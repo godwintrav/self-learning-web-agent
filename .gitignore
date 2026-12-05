@@ -8,3 +8,7 @@ data/database/*.db
 logs/*.jsonl
 recordings/*
 playwright-report/
+
+# Local test profiles and source CV
+/data/profiles/
+/updated-godwin-odenigbo-cv.pdf

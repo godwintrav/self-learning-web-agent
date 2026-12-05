@@ -33,9 +33,23 @@ uv run nzwa inspect https://example.com
 
 The browser runs in its own Playwright-managed Chromium instance. Use only test accounts and test data.
 
+## Learn a single-page application
+
+```bash
+HEADLESS=true uv run nzwa learn 'https://job-boards.greenhouse.io/greenhouse/jobs/8214721' \
+  --profile data/profiles/avery.json
+```
+
+Use a local JSON test profile and configure OpenAI in `.env`. The command maps
+fields from the live form, verifies values against the browser, and saves the
+workflow to SQLite when it reaches the final submit control. Browser write
+requests are blocked during this dry run. A résumé check confirms selection
+in the browser. The run summary and JSONL log report field checks and model
+usage.
+
 ## Safety boundary
 
-The initial implementation is inspection-only. Later application workflows will fill test/application data but must pause for explicit human review before final submission. Legal declarations and other sensitive attestations must come from verified user-provided data; the agent must not guess.
+The agent can inspect and dry-run a single-page application. Later application workflows will fill test/application data but must pause for explicit human review before final submission. Legal declarations and other sensitive attestations must come from verified user-provided data; the agent must not guess.
 
 ## Evidence discipline
 

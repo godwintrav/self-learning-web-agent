@@ -1,7 +1,9 @@
-import json
 from pathlib import Path
+
 import aiosqlite
+
 from near_zero_agent.models.page import PageSnapshot
+from near_zero_agent.models.workflow import WorkflowTemplate
 
 
 class WorkflowStore:
@@ -36,3 +38,19 @@ class WorkflowStore:
             )
             await db.commit()
             return int(cursor.lastrowid)
+
+    async def save_workflow(self, workflow: WorkflowTemplate) -> None:
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute(
+                """INSERT INTO workflows
+                   (workflow_id, platform, page_type, version, workflow_json)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    workflow.workflow_id,
+                    workflow.platform,
+                    workflow.page_type,
+                    workflow.version,
+                    workflow.model_dump_json(),
+                ),
+            )
+            await db.commit()

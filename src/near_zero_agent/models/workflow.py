@@ -1,4 +1,5 @@
 from typing import Any, Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -21,3 +22,14 @@ class WorkflowTemplate(BaseModel):
     steps: list[WorkflowStep] = Field(default_factory=list)
     success_count: int = 0
     failure_count: int = 0
+
+
+class FieldMapping(BaseModel):
+    field_id: int
+    profile_key: str
+    true_option: str | None
+    false_option: str | None
+
+
+class LearningPlan(BaseModel):
+    mappings: list[FieldMapping]

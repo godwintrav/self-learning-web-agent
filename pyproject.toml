@@ -21,7 +21,7 @@ dependencies = [
 dev = ["pytest>=8.4.0", "pytest-asyncio>=1.2.0", "ruff>=0.13.0", "mypy>=1.18.0"]
 
 [project.scripts]
-nzwa = "near_zero_agent.main:app"
+nzwa = "near_zero_agent.main:cli"
 
 [build-system]
 requires = ["hatchling"]

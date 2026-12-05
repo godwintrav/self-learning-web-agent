@@ -1,12 +1,16 @@
 import asyncio
-import json
+import sys
 from pathlib import Path
+from typing import Annotated
+
 import typer
 from rich.console import Console
 from rich.table import Table
+
 from near_zero_agent.browser.controller import open_page
 from near_zero_agent.browser.inspector import inspect_page
 from near_zero_agent.config.settings import settings
+from near_zero_agent.engine.learn import learn
 from near_zero_agent.memory.store import WorkflowStore
 from near_zero_agent.observability.run_logger import RunLogger
 
@@ -18,6 +22,21 @@ console = Console()
 def inspect(url: str) -> None:
     """Open a URL in an isolated browser and save a structured page snapshot."""
     asyncio.run(_inspect(url))
+
+
+@app.command("learn")
+def learn_application(url: str, profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)]) -> None:
+    """Learn a single-page application using a local test profile."""
+    logger = RunLogger(settings.log_directory)
+    try:
+        result = asyncio.run(learn(url, profile, logger))
+    except Exception as exc:  # noqa: BLE001 - CLI boundary for browser and API failures
+        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        console.print(f"Learning stopped: {reason}", markup=False)
+        console.print(f"Run log: {logger.path}", markup=False)
+        raise typer.Exit(1) from None
+    console.print(result)
+    console.print(f"Run log: {logger.path}")
 
 
 async def _inspect(url: str) -> None:
@@ -56,5 +75,11 @@ async def _inspect(url: str) -> None:
         raise
 
 
-if __name__ == "__main__":
+def cli() -> None:
+    if len(sys.argv) > 1 and sys.argv[1].startswith(("http://", "https://")):
+        sys.argv.insert(1, "inspect")
     app()
+
+
+if __name__ == "__main__":
+    cli()
