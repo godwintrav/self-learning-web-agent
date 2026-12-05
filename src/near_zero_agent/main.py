@@ -56,6 +56,8 @@ def _run(operation: Coroutine, logger: RunLogger, label: str) -> None:
         raise typer.Exit(1) from None
     console.print(result)
     console.print(f"Run log: {logger.path}")
+    if result.get("outcome") == "incomplete":
+        raise typer.Exit(1)
 
 
 async def _inspect(url: str) -> None:

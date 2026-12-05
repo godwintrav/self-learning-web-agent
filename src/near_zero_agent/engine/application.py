@@ -3,8 +3,9 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from playwright.async_api import Locator, Page, Route
+from playwright.async_api import Locator, Page, Request, Route
 
 from near_zero_agent.browser.controller import open_page
 from near_zero_agent.browser.inspector import inspect_page
@@ -18,11 +19,43 @@ def load_profile(path: Path) -> dict[str, str | bool]:
         not isinstance(value, (str, bool)) for value in profile.values()
     ):
         raise ValueError("Use a JSON object of string and boolean profile values.")
+    first, last = profile.get("first_name"), profile.get("last_name")
+    if "full_name" not in profile and isinstance(first, str) and isinstance(last, str):
+        profile["full_name"] = f"{first.strip()} {last.strip()}".strip()
     return profile
 
 
+_ASHBY_FORM_READS = {"ApiJobPosting", "ApiOrganizationFromHostedJobsPageName"}
+
+
+def _ashby_form_read(request: Request) -> bool:
+    url = urlsplit(request.url)
+    if (
+        request.method != "POST"
+        or url.scheme != "https"
+        or url.netloc != "jobs.ashbyhq.com"
+        or url.path != "/api/non-user-graphql"
+    ):
+        return False
+    try:
+        body = request.post_data_json
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(body, dict):
+        return False
+    operation = body.get("operationName")
+    query = body.get("query")
+    return bool(
+        isinstance(operation, str)
+        and operation in _ASHBY_FORM_READS
+        and isinstance(query, str)
+        and re.match(rf"^\s*query\s+{re.escape(operation)}\s*\(", query)
+        and not re.search(r"\b(?:mutation|subscription)\b", query)
+    )
+
+
 async def _read_only(route: Route) -> None:
-    if route.request.method in {"GET", "HEAD", "OPTIONS"}:
+    if route.request.method in {"GET", "HEAD", "OPTIONS"} or _ashby_form_read(route.request):
         await route.continue_()
     else:
         await route.abort()

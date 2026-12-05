@@ -47,6 +47,26 @@ requests are blocked during this dry run. A résumé check confirms selection
 in the browser. The run summary and JSONL log report field checks and model
 usage.
 
+### Profile facts and draft answers
+
+Use the local synthetic profiles `data/profiles/avery-rich.json` and
+`data/profiles/jordan-rich.json` to try richer inputs. Store a supplied
+experience fact as a complete first-person sentence under a descriptive
+`fact_*` key, such as `fact_python_api_experience`. Keep explicit preferences
+and attestations in their own keys. Set
+`acknowledge_candidate_privacy_notice` to allow routine candidate privacy
+notice acknowledgments. A location question uses `city`. When the form offers
+**Other** and an unambiguous follow-up, the agent can select Other and fill
+the city there.
+
+On learning, the model may choose up to three relevant fact keys for an
+unfamiliar factual experience question. The executor joins the corresponding
+sentences from the local profile and verifies the field in Chromium. The model
+receives keys and types. SQLite and logs record the recipe's keys without the
+draft text. Replay rebuilds the answer from the selected profile without a
+model call. Missing required facts or explicit answers are reported at the end. The
+agent fills the other fields and records an incomplete run.
+
 ## Replay a saved workflow
 
 Replay uses the active winner for the application URL. Pass `--workflow-id`
@@ -64,7 +84,8 @@ with attempt registration order as the final tie-breaker. URL lookup
 ignores recognized tracking parameters and retains job identifiers.
 
 Replay checks the live controls before filling. If a required field is
-added, replay pauses and logs the unmatched field. Run `learn` again with
+added, replay fills the matched controls and reports the new field as
+unanswered. Run `learn` again with
 the corresponding answer in the profile. A verified run on the changed
 layout can activate a new workflow revision for the same URL. Earlier
 workflows and attempt records remain available. Final Submit is the

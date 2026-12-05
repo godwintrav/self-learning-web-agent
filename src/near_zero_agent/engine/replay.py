@@ -6,7 +6,12 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 
-from near_zero_agent.browser.form import field_locator, fill_and_verify, read_options
+from near_zero_agent.browser.form import (
+    field_locator,
+    fill_and_verify,
+    is_identifiable,
+    read_options,
+)
 from near_zero_agent.config.settings import settings
 from near_zero_agent.engine.application import (
     application_fields,
@@ -14,6 +19,7 @@ from near_zero_agent.engine.application import (
     load_profile,
     verify_pre_submit,
 )
+from near_zero_agent.engine.profile_answers import allows_direct_answer, direct_answer, draft_answer
 from near_zero_agent.memory.store import WorkflowStore
 from near_zero_agent.models.page import FormField, LocatorCandidate
 from near_zero_agent.models.workflow import FieldMapping
@@ -93,15 +99,35 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
                     saved.locators.append(primary)
                 index = match_field(saved, live)
                 key = step.semantic_field
-                if index is None or index in matches or key not in profile:
+                source_keys = step.metadata.get("draft_source_keys", [])
+                if index is None or index in matches or (key not in profile and not source_keys):
                     logger.write("step_unmatched", {"step": number, "profile_key": key})
                     raise ValueError(
                         f"Saved step {number + 1} could not be matched to a field and profile key."
                     )
 
                 field = live[index]
+                if source_keys:
+                    try:
+                        answer = draft_answer(field, source_keys, profile)
+                    except ValueError:
+                        logger.write(
+                            "step_unmatched",
+                            {
+                                "step": number,
+                                "draft_source_keys": source_keys,
+                            },
+                        )
+                        raise ValueError(
+                            f"Saved draft for step {number + 1} needs profile facts."
+                        ) from None
+                else:
+                    if not allows_direct_answer(field, key):
+                        logger.write("step_unmatched", {"step": number, "profile_key": key})
+                        raise ValueError(f"Saved step {number + 1} needs explicit consent.")
+                    answer = direct_answer(field, key, profile)
                 control = field_locator(page, field)
-                if await control.count() != 1:
+                if not await is_identifiable(page, field):
                     logger.write("step_unmatched", {"step": number, "profile_key": key})
                     raise ValueError(f"Saved step {number + 1} matched an ambiguous control.")
                 options = await read_options(page, field, control)
@@ -120,9 +146,11 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
 
                 matches[index] = (
                     step.action,
+                    answer,
                     FieldMapping(
                         field_id=index,
                         profile_key=key,
+                        draft_source_keys=source_keys,
                         true_option=step.metadata.get("true_option"),
                         false_option=step.metadata.get("false_option"),
                     ),
@@ -133,15 +161,18 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
             ]
             if missing:
                 logger.write("fields_unmatched", {"field_ids": missing})
-                raise ValueError("The page has required fields outside the saved workflow.")
+                metrics["expected_fields"] += len(missing)
+                metrics["unanswered_fields"] = [
+                    live[index].label or str(index) for index in missing
+                ]
 
-            for index, (action, mapping) in matches.items():
+            for index, (action, answer, mapping) in matches.items():
                 try:
                     verified = await fill_and_verify(
                         page,
                         live[index],
                         mapping,
-                        profile[mapping.profile_key],
+                        answer,
                         profile_path.parent,
                     )
                 except (PlaywrightError, ValueError) as exc:
@@ -164,14 +195,18 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
                         "action": action,
                         "profile_key": mapping.profile_key,
                         "passed": verified,
+                        "draft_source_keys": mapping.draft_source_keys,
                     },
                 )
                 if not verified:
                     raise ValueError(f"Verification failed for saved field {index}.")
                 metrics["correct_fields"] += 1
 
-            await verify_pre_submit(page, submit)
-            outcome = "verified_pre_submit"
+            if missing:
+                outcome = "incomplete"
+            else:
+                await verify_pre_submit(page, submit)
+                outcome = "verified_pre_submit"
     except (PlaywrightError, ValueError) as exc:
         logger.write(
             "replay_paused",
@@ -182,5 +217,6 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
         raise
     finally:
         metrics["elapsed_seconds"] = round(monotonic() - started, 3)
-        logger.write("replay_completed", {"outcome": outcome, **metrics})
+        metrics["outcome"] = outcome
+        logger.write("replay_completed", metrics)
     return metrics

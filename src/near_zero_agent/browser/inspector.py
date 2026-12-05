@@ -12,7 +12,20 @@ async def inspect_page(page: Page) -> PageSnapshot:
           const style = window.getComputedStyle(el);
           const rect = el.getBoundingClientRect();
           return (el.type === 'file' && !el.disabled) || (style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0);
-        }).map(el => {
+        }).flatMap((el, _, visible) => {
+          const radios = el.type === 'radio' && el.name
+            ? visible.filter(r => r.type === 'radio' && r.name === el.name && r.form === el.form)
+            : [];
+          if (radios.length && radios[0] !== el) return [];
+          let group = el.parentElement;
+          if (radios.length) {
+            while (group && !radios.every(r => group.contains(r))) group = group.parentElement;
+          }
+          const wrapper = radios.length ? group?.parentElement : el.parentElement;
+          const preceding = wrapper?.previousElementSibling?.innerText?.trim();
+          const question = group?.closest('fieldset')?.querySelector('legend')?.innerText?.trim()
+            || (radios.length ? preceding : null);
+
           const id = el.id ? '#' + CSS.escape(el.id) : null;
           const labels = el.labels ? Array.from(el.labels).map(label => label.innerText.trim()).filter(Boolean) : [];
           const aria = el.getAttribute('aria-label');
@@ -22,13 +35,20 @@ async def inspect_page(page: Page) -> PageSnapshot:
             ? uploadLabel.trim() : (el.type === 'file' && el.id ? el.id.replaceAll('_', ' ') : null);
           const labelledBy = el.getAttribute('aria-labelledby');
           const labelledText = labelledBy ? labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' ').trim() : '';
-          const options = el.tagName === 'SELECT' ? Array.from(el.options).map(o => o.text.trim()).filter(Boolean) : [];
+          const options = radios.length
+            ? radios.map(r => r.labels?.[0]?.innerText.trim() || r.value)
+            : (el.tagName === 'SELECT' ? Array.from(el.options).map(o => o.text.trim()).filter(Boolean) : []);
+          const nameSelector = el.name ? (el.type === 'radio' ? 'input[type=radio]' : el.tagName.toLowerCase())
+            + '[name="' + CSS.escape(el.name) + '"]' : null;
+          const formSelector = el.form?.id ? '#' + CSS.escape(el.form.id) + ' ' : '';
+          const adjacentLabel = !radios.length && preceding?.endsWith('✱') ? preceding : null;
           return {
             tag: el.tagName.toLowerCase(), type: el.getAttribute('type') || el.tagName.toLowerCase(),
-            id, name: el.getAttribute('name'), placeholder: el.getAttribute('placeholder'),
-            label: fileLabel || labels[0] || aria || labelledText || null,
-            role: el.getAttribute('role'),
-            required: Boolean(el.required || el.getAttribute('aria-required') === 'true' || fileLabel?.endsWith('*')),
+            id, nameSelector: nameSelector ? formSelector + nameSelector : null, name: el.getAttribute('name'), placeholder: el.getAttribute('placeholder'),
+            label: question || fileLabel || labels[0] || aria || labelledText || adjacentLabel || null,
+            role: radios.length ? 'radio_group' : el.getAttribute('role'),
+            required: Boolean((radios.length ? radios.some(r => r.required) : el.required)
+              || el.getAttribute('aria-required') === 'true' || fileLabel?.endsWith('*') || adjacentLabel),
             options, testId: el.getAttribute('data-testid')
           };
         })"""
@@ -37,24 +57,26 @@ async def inspect_page(page: Page) -> PageSnapshot:
     fields: list[FormField] = []
     for item in data:
         locators: list[LocatorCandidate] = []
-        if item.get("id"):
+        if item.get("id") and item.get("role") != "radio_group":
             locators.append(LocatorCandidate(strategy="css", value=item["id"]))
-        if item.get("label"):
+        if item.get("nameSelector"):
+            locators.append(LocatorCandidate(strategy="css", value=item["nameSelector"]))
+        if item.get("label") and item["role"] != "radio_group":
             locators.append(LocatorCandidate(strategy="label", value=item["label"]))
-        if item.get("name"):
-            locators.append(LocatorCandidate(strategy="css", value=f'[name="{item["name"]}"]'))
         if item.get("testId"):
             locators.append(LocatorCandidate(strategy="test_id", value=item["testId"]))
         if item.get("placeholder"):
             locators.append(LocatorCandidate(strategy="placeholder", value=item["placeholder"]))
-        fields.append(FormField(
-            label=item.get("label"),
-            name=item.get("name"),
-            input_type=item.get("role") or item.get("type", "unknown"),
-            required=item.get("required", False),
-            options=item.get("options", []),
-            locators=locators,
-        ))
+        fields.append(
+            FormField(
+                label=item.get("label"),
+                name=item.get("name"),
+                input_type=item.get("role") or item.get("type", "unknown"),
+                required=item.get("required", False),
+                options=item.get("options", []),
+                locators=locators,
+            )
+        )
 
     return PageSnapshot(
         url=page.url,

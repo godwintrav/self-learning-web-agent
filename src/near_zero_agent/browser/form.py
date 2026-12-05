@@ -4,6 +4,7 @@ from pathlib import Path
 from playwright.async_api import Locator, Page
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
+from near_zero_agent.models.field_semantics import is_current_location
 from near_zero_agent.models.page import FormField
 from near_zero_agent.models.workflow import FieldMapping
 
@@ -17,6 +18,11 @@ def field_locator(page: Page, field: FormField) -> Locator:
     if candidate.strategy == "placeholder":
         return page.get_by_placeholder(candidate.value, exact=True)
     return page.get_by_label(candidate.value, exact=True)
+
+
+async def is_identifiable(page: Page, field: FormField) -> bool:
+    count = await field_locator(page, field).count()
+    return count == (len(field.options) if field.input_type == "radio_group" else 1)
 
 
 async def read_options(page: Page, field: FormField, control: Locator) -> list[str]:
@@ -73,21 +79,51 @@ async def fill_and_verify(
         if isinstance(value, bool)
         else value
     )
-    if not answer and isinstance(value, bool) and kind in {"combobox", "select"}:
+    if not answer and isinstance(value, bool) and kind in {"combobox", "select", "radio_group"}:
         answer = "Yes" if value else "No"
     if not answer:
         return False
+    if kind == "radio_group":
+        options = await control.evaluate_all(
+            "(nodes) => nodes.map(el => el.labels?.[0]?.innerText.trim() || el.value)"
+        )
+        if answer == "Eastern Time" and mapping.profile_key == "time_zone" and "EST" in options:
+            answer = "EST"
+        if options.count(answer) != 1:
+            return False
+        selected = control.nth(options.index(answer))
+        await selected.check()
+        return await selected.is_checked()
+
+    location = (
+        mapping.profile_key == "city" and isinstance(value, str) and is_current_location(field)
+    )
     if kind == "select":
+        native_options = await control.locator("option").all_text_contents()
+        if location and answer not in native_options and "Other" in native_options:
+            follow_up = await _other_location_field(page, control)
+            if follow_up is None:
+                return False
+            await control.select_option(label="Other")
+            return await control.locator(
+                "option:checked"
+            ).inner_text() == "Other" and await _fill_other_location(follow_up, answer)
         await control.select_option(label=answer)
         return await control.locator("option:checked").inner_text() == answer
     if kind == "combobox":
         await control.click()
         options = page.get_by_role("option")
+        if location and await control.get_attribute("aria-expanded") == "false":
+            await control.press("ArrowDown")
         if not await page.get_by_role("option", name=answer, exact=True).count() and isinstance(
             value, str
         ):
             await control.fill(answer.split(",", 1)[0])
-            await options.first.wait_for(timeout=8000)
+            try:
+                await options.first.wait_for(timeout=3000 if location else 8000)
+            except PlaywrightTimeout:
+                if not location:
+                    raise
 
         option = page.get_by_role("option", name=answer, exact=True)
         if not await option.count() and isinstance(value, str):
@@ -95,6 +131,20 @@ async def fill_and_verify(
                 "option",
                 name=re.compile(rf"\b{re.escape(answer)}\b", re.IGNORECASE),
             )
+        follow_up = None
+        if location and not await option.count():
+            # Clear the search filter before looking for the form's explicit fallback.
+            await control.fill("")
+            if await control.get_attribute("aria-expanded") == "false":
+                await control.press("ArrowDown")
+            other = page.get_by_role("option", name="Other", exact=True)
+            follow_up = await _other_location_field(page, control)
+            if follow_up is not None:
+                try:
+                    await other.wait_for(timeout=1800)
+                except PlaywrightTimeout:
+                    return False
+                option = other
         if await option.count() != 1:
             return False
         selected = (await option.inner_text()).strip()
@@ -104,7 +154,7 @@ async def fill_and_verify(
             else None
         )
         await option.click()
-        return await control.evaluate(
+        verified = await control.evaluate(
             """(el, [selected, flag]) => {
                 const group = el.closest('.select__control');
                 const display = group?.querySelector('.select__single-value');
@@ -116,6 +166,9 @@ async def fill_and_verify(
             }""",
             [selected, flag],
         )
+        return bool(verified) and (
+            follow_up is None or await _fill_other_location(follow_up, answer)
+        )
 
     if kind not in {"text", "email", "tel", "url", "number", "textarea", "search"}:
         return False
@@ -124,3 +177,28 @@ async def fill_and_verify(
     if kind == "tel":
         return re.sub(r"\D", "", actual) == re.sub(r"\D", "", answer)
     return actual == answer
+
+
+async def _other_location_field(page: Page, control: Locator) -> Locator | None:
+    form = page.locator("form").filter(has=control)
+    if await form.count() != 1:
+        return None
+    location = form.get_by_role(
+        "combobox", name=re.compile(r"current location|location \(city\)", re.IGNORECASE)
+    )
+    follow_up = form.locator("input:not([type=hidden]), textarea").and_(
+        form.get_by_label(
+            re.compile(r"""^if\s+["'“”]?other["'“”]?,?\s+please specify[:*]?\s*$""", re.IGNORECASE)
+        )
+    )
+    if await location.count() != 1 or await follow_up.count() != 1:
+        return None
+    return follow_up
+
+
+async def _fill_other_location(follow_up: Locator, answer: str) -> bool:
+    try:
+        await follow_up.fill(answer, timeout=2500)
+    except PlaywrightTimeout:
+        return False
+    return await follow_up.input_value() == answer

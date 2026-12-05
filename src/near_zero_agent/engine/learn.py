@@ -2,13 +2,25 @@ from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 
-from near_zero_agent.browser.form import field_locator, fill_and_verify, read_options
+from near_zero_agent.browser.form import (
+    field_locator,
+    fill_and_verify,
+    is_identifiable,
+    read_options,
+)
 from near_zero_agent.config.settings import settings
 from near_zero_agent.engine.application import (
     application_fields,
     application_page,
     load_profile,
     verify_pre_submit,
+)
+from near_zero_agent.engine.profile_answers import (
+    allows_direct_answer,
+    can_draft,
+    direct_answer,
+    draft_answer,
+    profile_mapping,
 )
 from near_zero_agent.llm.learning import plan_fields
 from near_zero_agent.memory.store import WorkflowStore
@@ -46,10 +58,13 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                 raise ValueError("No required application fields were identified.")
 
             observations = []
+            ambiguous = set()
             for index, field in fields.items():
                 control = field_locator(page, field)
-                if await control.count() != 1:
-                    raise ValueError(f"Field {index} is not uniquely identifiable.")
+                if not await is_identifiable(page, field):
+                    ambiguous.add(index)
+                    logger.write("field_unmatched", {"field_id": index, "reason": "locator"})
+                    continue
                 field.options = await read_options(page, field, control)
                 observations.append(
                     {
@@ -58,6 +73,7 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                         "type": field.input_type,
                         "required": field.required,
                         "options": field.options,
+                        "allows_draft": can_draft(field),
                     }
                 )
 
@@ -72,30 +88,67 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                 "field_plan",
                 {
                     "mappings": [
-                        {"field_id": index, "profile_key": mapping.profile_key}
+                        {
+                            "field_id": index,
+                            "profile_key": mapping.profile_key,
+                            "draft_source_keys": mapping.draft_source_keys,
+                        }
                         for index, mapping in mappings.items()
                     ]
                 },
             )
-            if (
-                len(mappings) != len(plan.mappings)
-                or not mappings.keys() <= fields.keys()
-                or any(mapping.profile_key not in profile for mapping in mappings.values())
-            ):
+            if len(mappings) != len(plan.mappings) or not mappings.keys() <= fields.keys():
                 raise ValueError("The model returned invalid or duplicate mappings.")
+            for index, field in fields.items():
+                if index in ambiguous:
+                    continue
+                mapping = profile_mapping(index, field, profile)
+                if mapping is not None:
+                    mappings[index] = mapping
+            answers = {}
+            rejected = []
+            for index, mapping in mappings.items():
+                key = mapping.profile_key
+                if index in ambiguous:
+                    rejected.append(index)
+                elif key is None and mapping.draft_source_keys:
+                    try:
+                        answers[index] = draft_answer(
+                            fields[index], mapping.draft_source_keys, profile
+                        )
+                    except ValueError:
+                        rejected.append(index)
+                elif (
+                    key is not None
+                    and key in profile
+                    and not key.startswith("fact_")
+                    and not mapping.draft_source_keys
+                    and allows_direct_answer(fields[index], key)
+                ):
+                    answers[index] = direct_answer(fields[index], key, profile)
+                else:
+                    rejected.append(index)
+            for index in rejected:
+                del mappings[index]
+            if rejected:
+                logger.write("mappings_rejected", {"field_ids": rejected})
             metrics["expected_fields"] = len(required | mappings.keys())
-            if any(field.input_type == "file" for field in fields.values()) and (
-                "resume_path" in profile
-                and not any(
-                    fields[index].input_type == "file" and mapping.profile_key == "resume_path"
-                    for index, mapping in mappings.items()
-                )
-            ):
-                raise ValueError("The résumé upload needs a verified mapping.")
             missing = required - mappings.keys()
-            if missing:
-                labels = ", ".join(fields[index].label or str(index) for index in sorted(missing))
-                raise ValueError(f"Required fields need a verified mapping: {labels}")
+            unanswered = [fields[index].label or str(index) for index in sorted(missing)]
+            file_fields = {index for index, field in fields.items() if field.input_type == "file"}
+            if (
+                file_fields
+                and "resume_path" in profile
+                and not any(
+                    mappings[index].profile_key == "resume_path"
+                    for index in file_fields & mappings.keys()
+                )
+                and not file_fields & missing
+            ):
+                unanswered.append("Resume/CV")
+                metrics["expected_fields"] += 1
+            if unanswered:
+                logger.write("fields_unanswered", {"fields": unanswered})
 
             steps = []
             for index in sorted(fields, key=lambda index: fields[index].input_type == "file"):
@@ -108,15 +161,21 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                     "file": "upload",
                     "combobox": "select",
                     "select": "select",
+                    "radio_group": "select",
                 }
                 action = actions.get(field.input_type, "fill")
                 metrics["actions"] += 1
                 logger.write(
                     "field_attempted",
-                    {"field_id": index, "action": action, "profile_key": mapping.profile_key},
+                    {
+                        "field_id": index,
+                        "action": action,
+                        "profile_key": mapping.profile_key,
+                        "draft_source_keys": mapping.draft_source_keys,
+                    },
                 )
                 verified = await fill_and_verify(
-                    page, field, mapping, profile[mapping.profile_key], profile_path.parent
+                    page, field, mapping, answers[index], profile_path.parent
                 )
                 logger.write(
                     "field_verified",
@@ -128,7 +187,8 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                     },
                 )
                 if not verified:
-                    raise ValueError(f"Verification failed for {field.label or field.name}.")
+                    unanswered.append(field.label or field.name or str(index))
+                    continue
                 metrics["correct_fields"] += 1
                 candidate = field.locators[0]
                 steps.append(
@@ -142,19 +202,28 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                             "field": field.model_dump(),
                             "true_option": mapping.true_option,
                             "false_option": mapping.false_option,
+                            **(
+                                {"draft_source_keys": mapping.draft_source_keys}
+                                if mapping.draft_source_keys
+                                else {}
+                            ),
                         },
                     )
                 )
 
-            await verify_pre_submit(page, submit)
-            workflow = WorkflowTemplate(
-                workflow_id=logger.run_id,
-                platform=urlsplit(page.url).hostname or "unknown",
-                page_type="application",
-                steps=steps,
-                success_count=1,
-            )
-            outcome = "verified_pre_submit"
+            if unanswered:
+                metrics["unanswered_fields"] = unanswered
+                outcome = "incomplete"
+            else:
+                await verify_pre_submit(page, submit)
+                workflow = WorkflowTemplate(
+                    workflow_id=logger.run_id,
+                    platform=urlsplit(page.url).hostname or "unknown",
+                    page_type="application",
+                    steps=steps,
+                    success_count=1,
+                )
+                outcome = "verified_pre_submit"
     finally:
         metrics["elapsed_seconds"] = round(monotonic() - started, 3)
         metrics["workflow_id"] = await store.record_attempt(
@@ -167,5 +236,6 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
             log_path=logger.path,
             workflow=workflow,
         )
-        logger.write("learning_completed", {"outcome": outcome, **metrics})
+        metrics["outcome"] = outcome
+        logger.write("learning_completed", metrics)
     return metrics

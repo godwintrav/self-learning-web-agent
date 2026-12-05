@@ -26,7 +26,8 @@ class WorkflowTemplate(BaseModel):
 
 class FieldMapping(BaseModel):
     field_id: int
-    profile_key: str
+    profile_key: str | None
+    draft_source_keys: list[str] = Field(default_factory=list)
     true_option: str | None
     false_option: str | None
 
