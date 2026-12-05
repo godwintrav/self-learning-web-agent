@@ -1,0 +1,60 @@
+import asyncio
+import json
+from pathlib import Path
+import typer
+from rich.console import Console
+from rich.table import Table
+from near_zero_agent.browser.controller import open_page
+from near_zero_agent.browser.inspector import inspect_page
+from near_zero_agent.config.settings import settings
+from near_zero_agent.memory.store import WorkflowStore
+from near_zero_agent.observability.run_logger import RunLogger
+
+app = typer.Typer(help="Near-Zero Web Agent")
+console = Console()
+
+
+@app.command()
+def inspect(url: str) -> None:
+    """Open a URL in an isolated browser and save a structured page snapshot."""
+    asyncio.run(_inspect(url))
+
+
+async def _inspect(url: str) -> None:
+    logger = RunLogger(settings.log_directory)
+    store = WorkflowStore(settings.database_path)
+    await store.initialize()
+    logger.write("navigation_started", {"url": url})
+    try:
+        async with open_page(headless=settings.headless) as page:
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            await page.wait_for_timeout(1200)
+            snapshot = await inspect_page(page)
+            snapshot_id = await store.save_snapshot(snapshot)
+            output_dir = Path("data/snapshots")
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output_path = output_dir / f"snapshot-{snapshot_id}.json"
+            output_path.write_text(snapshot.model_dump_json(indent=2), encoding="utf-8")
+            logger.write("inspection_completed", {
+                "url": url,
+                "http_status": response.status if response else None,
+                "title": snapshot.title,
+                "field_count": len(snapshot.fields),
+                "snapshot_path": str(output_path),
+            })
+            table = Table(title="Page inspection")
+            table.add_column("Field label")
+            table.add_column("Type")
+            table.add_column("Required")
+            for field in snapshot.fields:
+                table.add_row(field.label or "(unlabelled)", field.input_type, str(field.required))
+            console.print(table)
+            console.print(f"Saved snapshot: {output_path}")
+            console.print(f"Run log: {logger.path}")
+    except Exception as exc:
+        logger.write("inspection_failed", {"url": url, "error": repr(exc)})
+        raise
+
+
+if __name__ == "__main__":
+    app()

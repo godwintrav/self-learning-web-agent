@@ -1,0 +1,38 @@
+import json
+from pathlib import Path
+import aiosqlite
+from near_zero_agent.models.page import PageSnapshot
+
+
+class WorkflowStore:
+    def __init__(self, database_path: Path):
+        self.database_path = database_path
+
+    async def initialize(self) -> None:
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute("""CREATE TABLE IF NOT EXISTS page_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform TEXT,
+                url TEXT NOT NULL,
+                captured_at TEXT NOT NULL,
+                snapshot_json TEXT NOT NULL
+            )""")
+            await db.execute("""CREATE TABLE IF NOT EXISTS workflows (
+                workflow_id TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                page_type TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                workflow_json TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )""")
+            await db.commit()
+
+    async def save_snapshot(self, snapshot: PageSnapshot) -> int:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                "INSERT INTO page_snapshots(platform, url, captured_at, snapshot_json) VALUES (?, ?, ?, ?)",
+                (snapshot.platform, str(snapshot.url), snapshot.captured_at, snapshot.model_dump_json()),
+            )
+            await db.commit()
+            return int(cursor.lastrowid)
