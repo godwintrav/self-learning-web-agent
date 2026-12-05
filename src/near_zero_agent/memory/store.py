@@ -54,3 +54,12 @@ class WorkflowStore:
                 ),
             )
             await db.commit()
+
+    async def load_workflow(self, workflow_id: str) -> WorkflowTemplate | None:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                "SELECT workflow_json FROM workflows WHERE workflow_id = ?",
+                (workflow_id,),
+            )
+            row = await cursor.fetchone()
+        return WorkflowTemplate.model_validate_json(row[0]) if row else None

@@ -1,26 +1,19 @@
-import json
-import re
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 
-from playwright.async_api import Route
-
-from near_zero_agent.browser.controller import open_page
 from near_zero_agent.browser.form import field_locator, fill_and_verify, read_options
-from near_zero_agent.browser.inspector import inspect_page
 from near_zero_agent.config.settings import settings
+from near_zero_agent.engine.application import (
+    application_fields,
+    application_page,
+    load_profile,
+    verify_pre_submit,
+)
 from near_zero_agent.llm.learning import plan_fields
 from near_zero_agent.memory.store import WorkflowStore
 from near_zero_agent.models.workflow import WorkflowStep, WorkflowTemplate
 from near_zero_agent.observability.run_logger import RunLogger
-
-
-async def _read_only(route: Route) -> None:
-    if route.request.method in {"GET", "HEAD", "OPTIONS"}:
-        await route.continue_()
-    else:
-        await route.abort()
 
 
 async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
@@ -30,6 +23,9 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
         "ai_calls": 0,
         "input_tokens": None,
         "output_tokens": None,
+        "total_tokens": None,
+        "usage_status": "unavailable",
+        "pricing_status": "unavailable",
         "cost_usd": None,
         "correct_fields": 0,
         "expected_fields": 0,
@@ -37,30 +33,9 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
     }
     outcome = "failed"
     try:
-        profile = json.loads(profile_path.read_text(encoding="utf-8"))
-        if not isinstance(profile, dict) or any(
-            not isinstance(value, (str, bool)) for value in profile.values()
-        ):
-            raise ValueError("Use a JSON object of string and boolean profile values.")
-
-        async with open_page(headless=settings.headless) as page:
-            await page.route("**/*", _read_only)
-            response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            if response is None or not response.ok:
-                raise ValueError("The application page could not be opened.")
-            submit = page.get_by_role(
-                "button", name=re.compile(r"^(submit application|submit)$", re.IGNORECASE)
-            )
-            await submit.wait_for(timeout=10000)
-            page.set_default_timeout(10000)
-            snapshot = await inspect_page(page)
-            fields = {
-                index: field
-                for index, field in enumerate(snapshot.fields)
-                if field.locators
-                and (field.required or field.input_type == "file")
-                and not (field.input_type == "text" and not field.label)
-            }
+        profile = load_profile(profile_path)
+        async with application_page(url) as (page, submit):
+            fields = await application_fields(page)
             required = {index for index, field in fields.items() if field.required}
             metrics["expected_fields"] = len(required)
             if not required:
@@ -71,13 +46,14 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                 control = field_locator(page, field)
                 if await control.count() != 1:
                     raise ValueError(f"Field {index} is not uniquely identifiable.")
+                field.options = await read_options(page, field, control)
                 observations.append(
                     {
                         "field_id": index,
                         "label": field.label or field.name,
                         "type": field.input_type,
                         "required": field.required,
-                        "options": await read_options(page, field, control),
+                        "options": field.options,
                     }
                 )
 
@@ -123,6 +99,13 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                 if index not in mappings:
                     continue
                 mapping = mappings[index]
+                actions = {
+                    "checkbox": "check",
+                    "file": "upload",
+                    "combobox": "select",
+                    "select": "select",
+                }
+                action = actions.get(field.input_type, "fill")
                 verified = await fill_and_verify(
                     page, field, mapping, profile[mapping.profile_key], profile_path.parent
                 )
@@ -130,6 +113,7 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                     "field_verified",
                     {
                         "field_id": index,
+                        "action": action,
                         "profile_key": mapping.profile_key,
                         "passed": verified,
                     },
@@ -138,15 +122,9 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                     raise ValueError(f"Verification failed for {field.label or field.name}.")
                 metrics["correct_fields"] += 1
                 candidate = field.locators[0]
-                actions = {
-                    "checkbox": "check",
-                    "file": "upload",
-                    "combobox": "select",
-                    "select": "select",
-                }
                 steps.append(
                     WorkflowStep(
-                        action=actions.get(field.input_type, "fill"),
+                        action=action,
                         semantic_field=mapping.profile_key,
                         locator_strategy=candidate.strategy,
                         locator_value=candidate.value,
@@ -159,8 +137,7 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                     )
                 )
 
-            if not await submit.is_visible() or await page.locator("form :invalid").count():
-                raise ValueError("The application did not pass the pre-submit check.")
+            await verify_pre_submit(page, submit)
             workflow = WorkflowTemplate(
                 workflow_id=logger.run_id,
                 platform=urlsplit(page.url).hostname or "unknown",

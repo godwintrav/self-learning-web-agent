@@ -47,6 +47,19 @@ requests are blocked during this dry run. A résumé check confirms selection
 in the browser. The run summary and JSONL log report field checks and model
 usage.
 
+## Replay a saved workflow
+
+Set `WORKFLOW_ID` to the ID printed by `learn` and pass the profile you want to use.
+
+```bash
+HEADLESS=true uv run nzwa replay 'https://job-boards.greenhouse.io/greenhouse/jobs/8214721' \
+  --profile data/profiles/avery.json --workflow-id "$WORKFLOW_ID"
+```
+
+Replay checks the current form, fills it from the local profile, and stops
+before final Submit. A changed or ambiguous required field pauses the run
+and records the reason in the JSONL log.
+
 ## Safety boundary
 
 The agent can inspect and dry-run a single-page application. Later application workflows will fill test/application data but must pause for explicit human review before final submission. Legal declarations and other sensitive attestations must come from verified user-provided data; the agent must not guess.

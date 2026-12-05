@@ -46,6 +46,9 @@ async def plan_fields(
                 "input_tokens": None,
                 "output_tokens": None,
                 "cost_usd": None,
+                "total_tokens": None,
+                "usage_status": "unavailable",
+                "pricing_status": "unavailable",
             },
         )
         raise
@@ -55,7 +58,10 @@ async def plan_fields(
     if usage:
         metrics["input_tokens"] = usage.input_tokens
         metrics["output_tokens"] = usage.output_tokens
+        metrics["total_tokens"] = usage.total_tokens
+        metrics["usage_status"] = "reported"
     if usage and rates:
+        metrics["pricing_status"] = "estimated"
         cached = usage.input_tokens_details.cached_tokens
         metrics["cost_usd"] = (
             (usage.input_tokens - cached) * rates[0]
