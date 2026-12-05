@@ -30,8 +30,12 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
         "correct_fields": 0,
         "expected_fields": 0,
         "workflow_id": None,
+        "actions": 0,
     }
     outcome = "failed"
+    workflow = None
+    store = WorkflowStore(settings.database_path)
+    await store.initialize()
     try:
         profile = load_profile(profile_path)
         async with application_page(url) as (page, submit):
@@ -106,6 +110,11 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                     "select": "select",
                 }
                 action = actions.get(field.input_type, "fill")
+                metrics["actions"] += 1
+                logger.write(
+                    "field_attempted",
+                    {"field_id": index, "action": action, "profile_key": mapping.profile_key},
+                )
                 verified = await fill_and_verify(
                     page, field, mapping, profile[mapping.profile_key], profile_path.parent
                 )
@@ -145,12 +154,18 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                 steps=steps,
                 success_count=1,
             )
-            store = WorkflowStore(settings.database_path)
-            await store.initialize()
-            await store.save_workflow(workflow)
-            metrics["workflow_id"] = workflow.workflow_id
             outcome = "verified_pre_submit"
     finally:
         metrics["elapsed_seconds"] = round(monotonic() - started, 3)
+        metrics["workflow_id"] = await store.record_attempt(
+            url=url,
+            attempt_id=logger.run_id,
+            outcome=outcome,
+            actions=metrics["actions"],
+            cost_usd=metrics["cost_usd"],
+            elapsed_seconds=metrics["elapsed_seconds"],
+            log_path=logger.path,
+            workflow=workflow,
+        )
         logger.write("learning_completed", {"outcome": outcome, **metrics})
     return metrics

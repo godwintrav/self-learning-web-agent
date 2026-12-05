@@ -39,7 +39,7 @@ def learn_application(
 def replay_application(
     url: str,
     profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
-    workflow_id: Annotated[str, typer.Option()],
+    workflow_id: Annotated[str | None, typer.Option()] = None,
 ) -> None:
     """Reuse a verified SQLite workflow in an isolated browser."""
     logger = RunLogger(settings.log_directory, mode="replay")

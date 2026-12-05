@@ -49,16 +49,26 @@ usage.
 
 ## Replay a saved workflow
 
-Set `WORKFLOW_ID` to the ID printed by `learn` and pass the profile you want to use.
+Replay uses the active winner for the application URL. Pass `--workflow-id`
+to reproduce a specific earlier run.
 
 ```bash
 HEADLESS=true uv run nzwa replay 'https://job-boards.greenhouse.io/greenhouse/jobs/8214721' \
-  --profile data/profiles/avery.json --workflow-id "$WORKFLOW_ID"
+  --profile data/profiles/avery.json
 ```
 
-Replay checks the current form, fills it from the local profile, and stops
-before final Submit. A changed or ambiguous required field pauses the run
-and records the reason in the JSONL log.
+SQLite keeps one reusable workflow per exact instruction fingerprint and
+one attempt record per learning run. It ranks verified attempts for the
+active form layout by fewer actions, lower known cost, and shorter time,
+with attempt registration order as the final tie-breaker. URL lookup
+ignores recognized tracking parameters and retains job identifiers.
+
+Replay checks the live controls before filling. If a required field is
+added, replay pauses and logs the unmatched field. Run `learn` again with
+the corresponding answer in the profile. A verified run on the changed
+layout can activate a new workflow revision for the same URL. Earlier
+workflows and attempt records remain available. Final Submit is the
+stopping point in both modes.
 
 ## Safety boundary
 

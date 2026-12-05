@@ -47,7 +47,7 @@ def match_field(saved: FormField, live: dict[int, FormField]) -> int | None:
     return located[0] if len(located) == 1 else None
 
 
-async def replay(url: str, profile_path: Path, workflow_id: str, logger: RunLogger) -> dict:
+async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: RunLogger) -> dict:
     """Run a verified workflow against the live form without calling a model."""
     started = monotonic()
     metrics = {
@@ -67,6 +67,15 @@ async def replay(url: str, profile_path: Path, workflow_id: str, logger: RunLogg
         profile = load_profile(profile_path)
         store = WorkflowStore(settings.database_path)
         await store.initialize()
+        if workflow_id is None:
+            winner = await store.load_winner(url)
+            if winner is None:
+                raise ValueError("No active workflow for this form. Run learn first.")
+            workflow_id, attempt_id = winner
+            metrics["workflow_id"] = workflow_id
+            logger.write(
+                "workflow_selected", {"workflow_id": workflow_id, "attempt_id": attempt_id}
+            )
         workflow = await store.load_workflow(workflow_id)
         if workflow is None or not workflow.success_count or not workflow.steps:
             raise ValueError("No verified workflow found for that ID.")
