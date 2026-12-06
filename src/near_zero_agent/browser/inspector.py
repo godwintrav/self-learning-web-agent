@@ -23,8 +23,9 @@ async def inspect_page(page: Page) -> PageSnapshot:
           }
           const wrapper = radios.length ? group?.parentElement : el.parentElement;
           const preceding = wrapper?.previousElementSibling?.innerText?.trim();
-          const question = group?.closest('fieldset')?.querySelector('legend')?.innerText?.trim()
-            || (radios.length ? preceding : null);
+          const question = radios.length
+            ? (group?.closest('fieldset')?.querySelector('legend')?.innerText?.trim() || preceding)
+            : null;
 
           const id = el.id ? '#' + CSS.escape(el.id) : null;
           const labels = el.labels ? Array.from(el.labels).map(label => label.innerText.trim()).filter(Boolean) : [];

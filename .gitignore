@@ -12,3 +12,6 @@ playwright-report/
 # Local test profiles and source CV
 /data/profiles/
 /updated-godwin-odenigbo-cv.pdf
+
+# Private per-profile generated answers
+*.answers.sqlite3*

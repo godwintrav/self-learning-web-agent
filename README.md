@@ -67,6 +67,21 @@ draft text. Replay rebuilds the answer from the selected profile without a
 model call. Missing required facts or explicit answers are reported at the end. The
 agent fills the other fields and records an incomplete run.
 
+### Generate and reuse answers for unfamiliar questions
+
+When a required field remains unresolved, `learn` can batch those questions
+with public job context and profile evidence. The model proposes answers with
+source keys. A second model call reviews supported proposals, and Chromium
+checks the accepted value after filling. Unsupported questions appear in the
+incomplete-run summary.
+
+Verified generated answers are stored beside the profile in an ignored
+`*.answers.sqlite3` cache. The shared workflow records which field uses the cache.
+Reuse is scoped to the profile contents, job, question, control type, and options.
+A replay with a valid cache entry uses it directly. If a different profile has
+no cached answer for a saved generated step, replay batches generation and
+verification against that profile and caches successful answers separately.
+
 ## Replay a saved workflow
 
 Replay uses the active winner for the application URL. Pass `--workflow-id`

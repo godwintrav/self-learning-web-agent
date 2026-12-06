@@ -19,7 +19,9 @@ from near_zero_agent.engine.application import (
     load_profile,
     verify_pre_submit,
 )
+from near_zero_agent.engine.generated_answers import job_context, resolve_generated_answers
 from near_zero_agent.engine.profile_answers import allows_direct_answer, direct_answer, draft_answer
+from near_zero_agent.memory.private_answers import PrivateAnswerCache
 from near_zero_agent.memory.store import WorkflowStore
 from near_zero_agent.models.page import FormField, LocatorCandidate
 from near_zero_agent.models.workflow import FieldMapping
@@ -54,7 +56,7 @@ def match_field(saved: FormField, live: dict[int, FormField]) -> int | None:
 
 
 async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: RunLogger) -> dict:
-    """Run a verified workflow against the live form without calling a model."""
+    """Reuse a workflow and resolve any private answers missing from this profile cache."""
     started = monotonic()
     metrics = {
         "workflow_id": workflow_id,
@@ -92,6 +94,7 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
 
             live = await application_fields(page)
             matches = {}
+            private_fields = {}
             for number, step in enumerate(workflow.steps):
                 saved = FormField.model_validate(step.metadata.get("field", {}))
                 primary = LocatorCandidate(strategy=step.locator_strategy, value=step.locator_value)
@@ -100,14 +103,21 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
                 index = match_field(saved, live)
                 key = step.semantic_field
                 source_keys = step.metadata.get("draft_source_keys", [])
-                if index is None or index in matches or (key not in profile and not source_keys):
+                private_answer = step.metadata.get("uses_private_answer", False)
+                if (
+                    index is None
+                    or index in matches
+                    or (key not in profile and not source_keys and not private_answer)
+                ):
                     logger.write("step_unmatched", {"step": number, "profile_key": key})
                     raise ValueError(
                         f"Saved step {number + 1} could not be matched to a field and profile key."
                     )
 
                 field = live[index]
-                if source_keys:
+                if private_answer:
+                    answer = None
+                elif source_keys:
                     try:
                         answer = draft_answer(field, source_keys, profile)
                     except ValueError:
@@ -124,7 +134,9 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
                 else:
                     if not allows_direct_answer(field, key):
                         logger.write("step_unmatched", {"step": number, "profile_key": key})
-                        raise ValueError(f"Saved step {number + 1} needs explicit consent.")
+                        raise ValueError(
+                            f"Saved step {number + 1} needs an explicit matching profile answer."
+                        )
                     answer = direct_answer(field, key, profile)
                 control = field_locator(page, field)
                 if not await is_identifiable(page, field):
@@ -144,6 +156,9 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
                     )
                     raise ValueError(f"Options changed for saved step {number + 1}.")
 
+                if private_answer:
+                    field.options = options
+                    private_fields[index] = field
                 matches[index] = (
                     step.action,
                     answer,
@@ -156,17 +171,32 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
                     ),
                 )
 
+            cache = PrivateAnswerCache(profile_path, profile)
+            generated = (
+                await resolve_generated_answers(
+                    private_fields, profile, cache, await job_context(page, url), logger, metrics
+                )
+                if private_fields
+                else {}
+            )
+            unresolved = private_fields.keys() - generated.keys()
             missing = [
                 index for index, field in live.items() if field.required and index not in matches
             ]
             if missing:
                 logger.write("fields_unmatched", {"field_ids": missing})
                 metrics["expected_fields"] += len(missing)
+            if missing or unresolved:
                 metrics["unanswered_fields"] = [
-                    live[index].label or str(index) for index in missing
+                    live[index].label or str(index) for index in sorted(set(missing) | unresolved)
                 ]
 
             for index, (action, answer, mapping) in matches.items():
+                if index in unresolved:
+                    continue
+                private_answer = generated.get(index)
+                if private_answer is not None:
+                    answer = private_answer.value
                 try:
                     verified = await fill_and_verify(
                         page,
@@ -201,8 +231,15 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
                 if not verified:
                     raise ValueError(f"Verification failed for saved field {index}.")
                 metrics["correct_fields"] += 1
+                if private_answer is not None and private_answer.source_keys:
+                    await cache.save(
+                        private_answer.cache_key,
+                        live[index].label or "",
+                        private_answer.value,
+                        private_answer.source_keys,
+                    )
 
-            if missing:
+            if missing or unresolved:
                 outcome = "incomplete"
             else:
                 await verify_pre_submit(page, submit)

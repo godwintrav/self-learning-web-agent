@@ -56,10 +56,23 @@ def allows_direct_answer(field: FormField, key: str) -> bool:
     label = (field.label or "").casefold()
     words = set(re.findall(r"[a-z]+", label))
     currencies = set(_CURRENCY.findall((field.label or "").upper()))
-    if currencies and not currencies & set(key.upper().split("_")):
+    if (
+        currencies
+        and "salary" in words
+        and "expectations" in words
+        and not currencies & set(key.upper().split("_"))
+    ):
         return False
     if "referred" in words and "employee" in words and "employee" not in key.split("_"):
         return False
+    if {"gender", "identity"} <= words:
+        return key == "gender_identity"
+    if "sponsorship" in words:
+        if "sponsorship" not in key.split("_"):
+            return False
+        _, separator, jurisdiction = key.partition("_in_")
+        if separator and not set(jurisdiction.split("_")) <= words:
+            return False
     if {"marked", "sender", "safe"} <= words:
         return key == "marked_recruiting_sender_safe"
     if "consent" not in words:
@@ -76,6 +89,12 @@ def profile_mapping(
     words = set(re.findall(r"[a-z]+", label.casefold()))
     if is_current_location(field) and isinstance(profile.get("city"), str):
         key = "city"
+    elif (
+        {"gender", "identity"} <= words
+        and isinstance(profile.get("gender_identity"), str)
+        and field.options.count(profile["gender_identity"]) == 1
+    ):
+        key = "gender_identity"
     elif (
         {"currently", "living", "canada"} <= words
         and ("us" in words or "usa" in words)

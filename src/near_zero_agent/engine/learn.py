@@ -15,6 +15,7 @@ from near_zero_agent.engine.application import (
     load_profile,
     verify_pre_submit,
 )
+from near_zero_agent.engine.generated_answers import job_context, resolve_generated_answers
 from near_zero_agent.engine.profile_answers import (
     allows_direct_answer,
     can_draft,
@@ -23,8 +24,9 @@ from near_zero_agent.engine.profile_answers import (
     profile_mapping,
 )
 from near_zero_agent.llm.learning import plan_fields
+from near_zero_agent.memory.private_answers import PrivateAnswerCache
 from near_zero_agent.memory.store import WorkflowStore
-from near_zero_agent.models.workflow import WorkflowStep, WorkflowTemplate
+from near_zero_agent.models.workflow import FieldMapping, WorkflowStep, WorkflowTemplate
 from near_zero_agent.observability.run_logger import RunLogger
 
 
@@ -132,6 +134,22 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                 del mappings[index]
             if rejected:
                 logger.write("mappings_rejected", {"field_ids": rejected})
+            cache = PrivateAnswerCache(profile_path, profile)
+            unresolved = {
+                index: fields[index] for index in sorted(required - mappings.keys() - ambiguous)
+            }
+            generated = (
+                await resolve_generated_answers(
+                    unresolved, profile, cache, await job_context(page, url), logger, metrics
+                )
+                if unresolved
+                else {}
+            )
+            for index, answer in generated.items():
+                answers[index] = answer.value
+                mappings[index] = FieldMapping(
+                    field_id=index, profile_key=None, true_option=None, false_option=None
+                )
             metrics["expected_fields"] = len(required | mappings.keys())
             missing = required - mappings.keys()
             unanswered = [fields[index].label or str(index) for index in sorted(missing)]
@@ -190,6 +208,14 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                     unanswered.append(field.label or field.name or str(index))
                     continue
                 metrics["correct_fields"] += 1
+                private_answer = generated.get(index)
+                if private_answer is not None and private_answer.source_keys:
+                    await cache.save(
+                        private_answer.cache_key,
+                        field.label or "",
+                        private_answer.value,
+                        private_answer.source_keys,
+                    )
                 candidate = field.locators[0]
                 steps.append(
                     WorkflowStep(
@@ -202,6 +228,7 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                             "field": field.model_dump(),
                             "true_option": mapping.true_option,
                             "false_option": mapping.false_option,
+                            **({"uses_private_answer": True} if index in generated else {}),
                             **(
                                 {"draft_source_keys": mapping.draft_source_keys}
                                 if mapping.draft_source_keys
