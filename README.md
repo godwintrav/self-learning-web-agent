@@ -33,7 +33,7 @@ uv run nzwa inspect https://example.com
 
 The browser runs in its own Playwright-managed Chromium instance. Use only test accounts and test data.
 
-## Learn a single-page application
+## Learn an application
 
 ```bash
 HEADLESS=true uv run nzwa learn 'https://job-boards.greenhouse.io/greenhouse/jobs/8214721' \
@@ -106,9 +106,22 @@ layout can activate a new workflow revision for the same URL. Earlier
 workflows and attempt records remain available. Final Submit is the
 stopping point in both modes.
 
+## Multi-page forms
+
+Learning verifies the current page before clicking an unambiguous **Next** or
+**Continue** control. A verified change in the URL path, headings, or visible
+form step allows it to continue. Replay checks each saved transition and stops
+if the next page differs. A visible final **Submit** control ends the run
+without a click. Set `MAX_APPLICATION_PAGES` to override the default limit
+of ten.
+
+This works for intermediate steps that can advance under the dry-run network
+rules. A site that requires sign-in or a server write to advance needs a
+separate test setup.
+
 ## Safety boundary
 
-The agent can inspect and dry-run a single-page application. Later application workflows will fill test/application data but must pause for explicit human review before final submission. Legal declarations and other sensitive attestations must come from verified user-provided data; the agent must not guess.
+The agent can inspect and dry-run an application across multiple pages. Later application workflows will fill test/application data but must pause for explicit human review before final submission. Legal declarations and other sensitive attestations must come from verified user-provided data; the agent must not guess.
 
 ## Evidence discipline
 

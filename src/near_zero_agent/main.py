@@ -30,7 +30,7 @@ def inspect(url: str) -> None:
 def learn_application(
     url: str, profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)]
 ) -> None:
-    """Learn a single-page application using a local test profile."""
+    """Learn an application using a local test profile."""
     logger = RunLogger(settings.log_directory, mode="learn")
     _run(learn(url, profile, logger), logger, "Learning")
 

@@ -13,6 +13,12 @@ class WorkflowStep(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class PageTransition(BaseModel):
+    after_step: int = Field(ge=0)
+    control: str
+    next_signature: str
+
+
 class WorkflowTemplate(BaseModel):
     workflow_id: str
     platform: str
@@ -20,6 +26,7 @@ class WorkflowTemplate(BaseModel):
     version: int = 1
     fields: list[dict[str, Any]] = Field(default_factory=list)
     steps: list[WorkflowStep] = Field(default_factory=list)
+    transitions: list[PageTransition] = Field(default_factory=list)
     success_count: int = 0
     failure_count: int = 0
 

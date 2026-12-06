@@ -11,7 +11,7 @@ async def inspect_page(page: Page) -> PageSnapshot:
         """elements => elements.filter(el => {
           const style = window.getComputedStyle(el);
           const rect = el.getBoundingClientRect();
-          return (el.type === 'file' && !el.disabled) || (style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0);
+          return (el.type === 'file' && !el.disabled && el.parentElement?.checkVisibility()) || (style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0);
         }).flatMap((el, _, visible) => {
           const radios = el.type === 'radio' && el.name
             ? visible.filter(r => r.type === 'radio' && r.name === el.name && r.form === el.form)
@@ -44,7 +44,7 @@ async def inspect_page(page: Page) -> PageSnapshot:
           const formSelector = el.form?.id ? '#' + CSS.escape(el.form.id) + ' ' : '';
           const adjacentLabel = !radios.length && preceding?.endsWith('✱') ? preceding : null;
           return {
-            tag: el.tagName.toLowerCase(), type: el.getAttribute('type') || el.tagName.toLowerCase(),
+            tag: el.tagName.toLowerCase(), type: el.tagName === 'INPUT' ? el.type : (el.getAttribute('type') || el.tagName.toLowerCase()),
             id, nameSelector: nameSelector ? formSelector + nameSelector : null, name: el.getAttribute('name'), placeholder: el.getAttribute('placeholder'),
             label: question || fileLabel || labels[0] || aria || labelledText || adjacentLabel || null,
             role: radios.length ? 'radio_group' : el.getAttribute('role'),

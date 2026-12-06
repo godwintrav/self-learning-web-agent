@@ -1,4 +1,6 @@
 from pathlib import Path
+
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,6 +14,7 @@ class Settings(BaseSettings):
     database_path: Path = Path("data/database/agent.db")
     log_directory: Path = Path("logs")
     headless: bool = False
+    max_application_pages: int = Field(default=10, ge=1)
 
 
 settings = Settings()

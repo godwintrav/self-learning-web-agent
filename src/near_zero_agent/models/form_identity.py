@@ -36,7 +36,15 @@ def workflow_fingerprints(workflow: WorkflowTemplate) -> tuple[str, str]:
         field = step["metadata"]["field"]
         field["options"] = sorted(set(field["options"]))
         fields.append((field["label"], field["input_type"], field["required"]))
-    return (
-        _digest((workflow.platform, workflow.page_type, workflow.version, steps)),
-        _digest(sorted(fields, key=repr)),
-    )
+    instructions = [workflow.platform, workflow.page_type, workflow.version, steps]
+    layout: object = sorted(fields, key=repr)
+    if workflow.transitions:
+        instructions.append([transition.model_dump() for transition in workflow.transitions])
+        layout = (
+            [
+                (transition.after_step, transition.next_signature)
+                for transition in workflow.transitions
+            ],
+            fields,
+        )
+    return _digest(instructions), _digest(layout)
