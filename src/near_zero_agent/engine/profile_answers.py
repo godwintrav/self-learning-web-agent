@@ -1,4 +1,6 @@
+import hashlib
 import re
+from decimal import ROUND_HALF_UP, Decimal
 
 from near_zero_agent.models.field_semantics import (
     PRIVACY_NOTICE_KEY,
@@ -7,6 +9,51 @@ from near_zero_agent.models.field_semantics import (
 )
 from near_zero_agent.models.page import FormField
 from near_zero_agent.models.workflow import FieldMapping
+
+ROUTINE_PRIVACY_APPROVAL_KEY = "approve_routine_applicant_privacy_notices"
+PRIVACY_CERTIFICATION_KEY = "certify_applicant_privacy_notice_sha256"
+DEMOGRAPHIC_CONSENT_KEY = "consent_to_candidate_demographic_data_processing"
+
+
+def _routine_privacy_approval(field: FormField) -> bool:
+    label = " ".join((field.label or "").casefold().split()).lstrip("* ").strip()
+    # The affirmative declaration must concern the applicant privacy notice itself.
+    declaration = label.split(":", 1)[0].rstrip(".?")
+    return bool(
+        field.input_type in {"checkbox", "radio_group", "select", "combobox"}
+        and re.fullmatch(
+            r"(?:i certify that )?i have read and agree to (?:the )?(?:[a-z0-9& .'-]+ )?"
+            r"(?:applicant|candidate|recruitment|job application) (?:data )?privacy (?:policy|notice)(?: below)?",
+            declaration,
+        )
+        and not re.search(r"\b(?:advertis\w*|marketing|record\w*|sell\w*|sale|publish\w*)\b", label)
+    )
+
+
+def privacy_notice_fingerprint(field: FormField) -> str | None:
+    label = " ".join((field.label or "").casefold().split())
+    if not re.match(
+        r"^\*?\s*i certify that i have read and agree to the applicant data privacy policy\b", label
+    ):
+        return None
+    return hashlib.sha256(label.encode()).hexdigest()
+
+
+def _demographic_consent(field: FormField) -> bool:
+    label = (field.label or "").casefold()
+    return bool(
+        field.input_type == "checkbox"
+        and re.search(r"\bconsent\b", label)
+        and re.search(r"\bdemographic\b", label)
+        and re.search(r"\b(?:responses|data|information|survey)\b", label)
+        and re.search(r"\b(?:collect|store|process|use)\w*\b", label)
+        and not re.search(
+            r"\b(?:marketing|recording|shar\w*|sell\w*|sale|disclos\w*|"
+            r"third[- ]part\w*|public\w*|publish\w*)\b",
+            label,
+        )
+    )
+
 
 # Drafts are reserved for factual experience questions. Preferences and
 # attestations require a direct profile value.
@@ -49,8 +96,66 @@ def draft_answer(field: FormField, keys: list[str], profile: dict[str, str | boo
     return " ".join(sentences)
 
 
+def add_rate_equivalents(profile: dict[str, str | bool]) -> None:
+    """Derive equivalent gross rates using 2,080 hours and 12 months per year."""
+    for key, value in list(profile.items()):
+        match = re.fullmatch(r"annual_gross_salary_expectation_([a-z]{3})", key)
+        if (
+            match is None
+            or not isinstance(value, str)
+            or not re.fullmatch(r"\d+(?:\.\d{1,2})?", value)
+        ):
+            continue
+        currency = match[1]
+        if not _CURRENCY.fullmatch(currency.upper()):
+            continue
+        annual = Decimal(value)
+        for period_key, units in (
+            (f"hourly_rate_expectation_{currency}", 2080),
+            (f"monthly_gross_salary_expectation_{currency}", 12),
+        ):
+            equivalent = (annual / units).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            profile.setdefault(period_key, str(equivalent))
+
+
+def required_answer_scope(field: FormField) -> str | None:
+    label = (field.label or "").casefold()
+    if re.search(r"\b(?:hourly (?:rate|pay|wage|salary|compensation)|per hour)\b", label):
+        return "hourly"
+    if re.search(r"\b(?:monthly (?:rate|pay|salary|compensation)|per month)\b", label):
+        return "monthly"
+    if re.search(r"\b(?:fixed[- ]term|contract)\b", label) and re.search(
+        r"\b(?:comfortable|willing|accept)\b", label
+    ):
+        return "contract"
+    if "tool" in label and re.search(r"\b(?:misused|ignored|misuse)\b", label):
+        return "incident"
+    if "ai-assisted development" in label and "day to day" in label:
+        return "ai_workflow"
+    return None
+
+
+def supports_answer_scope(scope: str | None, key: str) -> bool:
+    if scope == "contract":
+        return bool({"contract", "contracts"} & set(key.split("_")))
+    if scope == "ai_workflow":
+        return "ai" in key.split("_") and any(
+            token in key.split("_") for token in ("workflow", "tools", "practice")
+        )
+    return scope is None or scope in key.split("_")
+
+
 def allows_direct_answer(field: FormField, key: str) -> bool:
     """Require an explicitly named answer when the page asks for consent."""
+    scope = required_answer_scope(field)
+    if not supports_answer_scope(scope, key):
+        return False
+    if key == ROUTINE_PRIVACY_APPROVAL_KEY:
+        return _routine_privacy_approval(field)
+    if key == PRIVACY_CERTIFICATION_KEY or privacy_notice_fingerprint(field) is not None:
+        return key == PRIVACY_CERTIFICATION_KEY and privacy_notice_fingerprint(field) is not None
+    if key == DEMOGRAPHIC_CONSENT_KEY:
+        return _demographic_consent(field)
     if is_privacy_notice_ack(field) or key == PRIVACY_NOTICE_KEY:
         return key == PRIVACY_NOTICE_KEY and is_privacy_notice_ack(field)
     label = (field.label or "").casefold()
@@ -58,13 +163,14 @@ def allows_direct_answer(field: FormField, key: str) -> bool:
     currencies = set(_CURRENCY.findall((field.label or "").upper()))
     if (
         currencies
-        and "salary" in words
-        and "expectations" in words
+        and (scope in {"hourly", "monthly"} or {"salary", "expectations"} <= words)
         and not currencies & set(key.upper().split("_"))
     ):
         return False
     if "referred" in words and "employee" in words and "employee" not in key.split("_"):
         return False
+    if re.search(r"\bpreferred (?:first )?name\b", label):
+        return key in {"preferred_name", "preferred_first_name"}
     if {"gender", "identity"} <= words:
         return key == "gender_identity"
     if "sponsorship" in words:
@@ -75,9 +181,29 @@ def allows_direct_answer(field: FormField, key: str) -> bool:
             return False
     if {"marked", "sender", "safe"} <= words:
         return key == "marked_recruiting_sender_safe"
+    if re.search(r"\bi (?:certify|attest)\b", label):
+        return key.startswith(("certify_", "attest_"))
     if "consent" not in words:
         return True
-    filler = {"i", "do", "you", "your", "to", "the", "for", "a", "an", "my", "this"}
+    filler = {
+        "i",
+        "do",
+        "you",
+        "your",
+        "to",
+        "the",
+        "for",
+        "a",
+        "an",
+        "my",
+        "this",
+        "by",
+        "checking",
+        "box",
+        "and",
+        "above",
+        "of",
+    }
     return words - filler <= set(key.casefold().split("_"))
 
 
@@ -87,7 +213,38 @@ def profile_mapping(
     """Resolve standard questions with explicit profile data and observed options."""
     label = field.label or ""
     words = set(re.findall(r"[a-z]+", label.casefold()))
-    if is_current_location(field) and isinstance(profile.get("city"), str):
+    fingerprint = privacy_notice_fingerprint(field)
+    scope = required_answer_scope(field)
+    if scope in {"hourly", "monthly"}:
+        rates = [
+            key
+            for key, value in profile.items()
+            if key.startswith(("hourly_rate_expectation_", "monthly_gross_salary_expectation_"))
+            and isinstance(value, str)
+            and value.strip()
+            and allows_direct_answer(field, key)
+        ]
+        if field.input_type not in {"text", "textarea", "number"} or len(rates) != 1:
+            return None
+        key = rates[0]
+    elif (
+        scope == "contract"
+        and re.search(r"\bfull[- ]time\b", label, re.IGNORECASE)
+        and re.search(r"\bfixed[- ]term\b", label, re.IGNORECASE)
+        and {option.casefold() for option in field.options} == {"yes", "no"}
+        and isinstance(profile.get("accepts_full_time_fixed_term_contracts"), bool)
+    ):
+        return FieldMapping(
+            field_id=index,
+            profile_key="accepts_full_time_fixed_term_contracts",
+            true_option=next(option for option in field.options if option.casefold() == "yes"),
+            false_option=next(option for option in field.options if option.casefold() == "no"),
+        )
+    elif _routine_privacy_approval(field) and profile.get(ROUTINE_PRIVACY_APPROVAL_KEY) is True:
+        key = ROUTINE_PRIVACY_APPROVAL_KEY
+    elif fingerprint is not None and profile.get(PRIVACY_CERTIFICATION_KEY) == fingerprint:
+        key = PRIVACY_CERTIFICATION_KEY
+    elif is_current_location(field) and isinstance(profile.get("city"), str):
         key = "city"
     elif (
         {"gender", "identity"} <= words
@@ -120,6 +277,19 @@ def profile_mapping(
         if field.input_type not in {"text", "textarea"} or len(salary_keys) != 1:
             return None
         key = salary_keys[0]
+    elif _demographic_consent(field) and isinstance(profile.get(DEMOGRAPHIC_CONSENT_KEY), bool):
+        key = DEMOGRAPHIC_CONSENT_KEY
+    elif field.input_type == "checkbox" and "consent" in words:
+        matching = [
+            key
+            for key, value in profile.items()
+            if key.startswith("consent_")
+            and isinstance(value, bool)
+            and allows_direct_answer(field, key)
+        ]
+        if len(matching) != 1:
+            return None
+        key = matching[0]
     elif (
         is_privacy_notice_ack(field)
         and profile.get(PRIVACY_NOTICE_KEY) is True
@@ -138,10 +308,19 @@ def profile_mapping(
 
 def direct_answer(field: FormField, key: str, profile: dict[str, str | bool]) -> str | bool:
     value = profile[key]
+    if key == PRIVACY_CERTIFICATION_KEY:
+        fingerprint = privacy_notice_fingerprint(field)
+        return True if fingerprint is not None and fingerprint == value else ""
     currency = key.rsplit("_", 1)[-1].upper()
     if (
         isinstance(value, str)
-        and key.startswith("annual_gross_salary_expectation_")
+        and key.startswith(
+            (
+                "annual_gross_salary_expectation_",
+                "hourly_rate_expectation_",
+                "monthly_gross_salary_expectation_",
+            )
+        )
         and _CURRENCY.fullmatch(currency)
         and not _CURRENCY.search((field.label or "").upper())
         and field.input_type in {"text", "textarea"}

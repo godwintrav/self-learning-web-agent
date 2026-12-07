@@ -55,7 +55,9 @@ experience fact as a complete first-person sentence under a descriptive
 `fact_*` key, such as `fact_python_api_experience`. Keep explicit preferences
 and attestations in their own keys. Set
 `acknowledge_candidate_privacy_notice` to allow routine candidate privacy
-notice acknowledgments. A location question uses `city`. When the form offers
+notice acknowledgments. The explicit `consent_to_candidate_demographic_data_processing`
+preference covers equivalent candidate survey consent checkboxes, including
+controls revealed after another answer. A location question uses `city`. When the form offers
 **Other** and an unambiguous follow-up, the agent can select Other and fill
 the city there.
 
@@ -82,6 +84,28 @@ A replay with a valid cache entry uses it directly. If a different profile has
 no cached answer for a saved generated step, replay batches generation and
 verification against that profile and caches successful answers separately.
 
+Verified open answers can also produce a reusable template. For recognized
+motivation questions and equivalent experience questions about the same topic,
+the private cache can reuse the template on a new posting and substitute
+`{company}` and `{role}` from that posting. Other questions may still need a
+mapping call. Employer-specific facts such as prior employment and sponsorship
+remain scoped to the corresponding job or jurisdiction.
+
+Use a public employer posting URL to let the CLI capture the job details
+before following **Apply**. When opened directly on a form, the CLI can also
+look for the matching public overview on separate `/apply` and `/application`
+routes. A posting and its application form use the same saved workflow when
+they resolve to the same application URL.
+
+```bash
+HEADLESS=false uv run nzwa learn 'https://apply.workable.com/fable-1/j/2535E7A852/' \
+  --profile data/profiles/avery-rich.json
+```
+
+Job pages that omit details can use `--job-context path/to/job.json` as an
+override. The JSON can supply `company`, `role`, `country`, and `description`
+from the original posting. Use the same override when replaying.
+
 ## Replay a saved workflow
 
 Replay uses the active winner for the application URL. Pass `--workflow-id`
@@ -105,6 +129,19 @@ the corresponding answer in the profile. A verified run on the changed
 layout can activate a new workflow revision for the same URL. Earlier
 workflows and attempt records remain available. Final Submit is the
 stopping point in both modes.
+
+## Measure the AI-every-field baseline
+
+```bash
+HEADLESS=true uv run nzwa baseline 'https://job-boards.greenhouse.io/greenhouse/jobs/8214721' \
+  --profile data/profiles/avery.json
+```
+
+Baseline requests a fresh model mapping for each required field and résumé
+control. It uses the same executor, validation, and pre-submit stop as
+learning and replay. Unresolved fields can receive extra model calls for
+generation and verification. Baseline runs keep their JSONL evidence and
+leave workflow storage and private answer caches untouched.
 
 ## Multi-page forms
 

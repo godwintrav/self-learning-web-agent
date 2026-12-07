@@ -28,11 +28,26 @@ def inspect(url: str) -> None:
 
 @app.command("learn")
 def learn_application(
-    url: str, profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)]
+    url: str,
+    profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
 ) -> None:
     """Learn an application using a local test profile."""
     logger = RunLogger(settings.log_directory, mode="learn")
-    _run(learn(url, profile, logger), logger, "Learning")
+    _run(learn(url, profile, logger, job_context_path=job_context), logger, "Learning")
+
+
+@app.command("baseline")
+def baseline_application(
+    url: str,
+    profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
+) -> None:
+    """Ask the model for each field decision without workflow or answer reuse."""
+    logger = RunLogger(settings.log_directory, mode="baseline")
+    _run(
+        learn(url, profile, logger, baseline=True, job_context_path=job_context), logger, "Baseline"
+    )
 
 
 @app.command("replay")
@@ -40,10 +55,11 @@ def replay_application(
     url: str,
     profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
     workflow_id: Annotated[str | None, typer.Option()] = None,
+    job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
 ) -> None:
     """Reuse a verified SQLite workflow in an isolated browser."""
     logger = RunLogger(settings.log_directory, mode="replay")
-    _run(replay(url, profile, workflow_id, logger), logger, "Replay")
+    _run(replay(url, profile, workflow_id, logger, job_context_path=job_context), logger, "Replay")
 
 
 def _run(operation: Coroutine, logger: RunLogger, label: str) -> None:

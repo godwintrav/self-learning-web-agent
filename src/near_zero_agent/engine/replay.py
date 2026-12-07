@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
@@ -17,13 +18,25 @@ from near_zero_agent.config.settings import settings
 from near_zero_agent.engine.application import (
     FormPage,
     advance_form,
-    application_page,
+    application_fields,
     current_form_page,
+    field_identity,
     load_profile,
+    open_job_application,
     verify_pre_submit,
 )
-from near_zero_agent.engine.generated_answers import job_context, resolve_generated_answers
-from near_zero_agent.engine.profile_answers import allows_direct_answer, direct_answer, draft_answer
+from near_zero_agent.engine.generated_answers import (
+    remember_verified,
+    resolve_generated_answers,
+)
+from near_zero_agent.engine.job_context import job_context, load_job_context
+from near_zero_agent.engine.profile_answers import (
+    PRIVACY_CERTIFICATION_KEY,
+    ROUTINE_PRIVACY_APPROVAL_KEY,
+    allows_direct_answer,
+    direct_answer,
+    draft_answer,
+)
 from near_zero_agent.memory.private_answers import PrivateAnswerCache
 from near_zero_agent.memory.store import WorkflowStore
 from near_zero_agent.models.page import FormField, LocatorCandidate
@@ -58,7 +71,14 @@ def match_field(saved: FormField, live: dict[int, FormField]) -> int | None:
     return located[0] if len(located) == 1 else None
 
 
-async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: RunLogger) -> dict:
+async def replay(
+    url: str,
+    profile_path: Path,
+    workflow_id: str | None,
+    logger: RunLogger,
+    *,
+    job_context_path: Path | None = None,
+) -> dict:
     """Reuse a workflow and resolve any private answers missing from this profile cache."""
     started = monotonic()
     metrics = {
@@ -78,30 +98,38 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
     outcome = "paused"
     try:
         profile = load_profile(profile_path)
+        supplied_context = load_job_context(job_context_path)
         store = WorkflowStore(settings.database_path)
         await store.initialize()
-        if workflow_id is None:
-            winner = await store.load_winner(url)
-            if winner is None:
-                raise ValueError("No active workflow for this form. Run learn first.")
-            workflow_id, attempt_id = winner
-            metrics["workflow_id"] = workflow_id
-            logger.write(
-                "workflow_selected", {"workflow_id": workflow_id, "attempt_id": attempt_id}
-            )
-        workflow = await store.load_workflow(workflow_id)
-        if workflow is None or not workflow.success_count or not workflow.steps:
-            raise ValueError("No verified workflow found for that ID.")
-        metrics["expected_fields"] = len(workflow.steps)
-        transitions = workflow.transitions
-        boundaries = [transition.after_step for transition in transitions]
-        if boundaries != sorted(boundaries) or any(end > len(workflow.steps) for end in boundaries):
-            raise ValueError("The saved page boundaries are invalid.")
-        if len(transitions) + 1 > settings.max_application_pages:
-            raise ValueError("The saved workflow exceeds the configured page limit.")
-
         cache = PrivateAnswerCache(profile_path, profile)
-        async with application_page(url) as page:
+        async with open_job_application(url, logger, lookup_overview=not supplied_context) as (
+            page,
+            application_url,
+            posting_context,
+        ):
+            supplied_context = {**posting_context, **supplied_context}
+            if workflow_id is None:
+                winner = await store.load_winner(application_url)
+                if winner is None:
+                    raise ValueError("No active workflow for this form. Run learn first.")
+                workflow_id, attempt_id = winner
+                metrics["workflow_id"] = workflow_id
+                logger.write(
+                    "workflow_selected", {"workflow_id": workflow_id, "attempt_id": attempt_id}
+                )
+            workflow = await store.load_workflow(workflow_id)
+            if workflow is None or not workflow.success_count or not workflow.steps:
+                raise ValueError("No verified workflow found for that ID.")
+            metrics["expected_fields"] = len(workflow.steps)
+            transitions = workflow.transitions
+            boundaries = [transition.after_step for transition in transitions]
+            if boundaries != sorted(boundaries) or any(
+                end > len(workflow.steps) for end in boundaries
+            ):
+                raise ValueError("The saved page boundaries are invalid.")
+            if len(transitions) + 1 > settings.max_application_pages:
+                raise ValueError("The saved workflow exceeds the configured page limit.")
+
             if urlsplit(page.url).hostname != workflow.platform:
                 raise ValueError("The application host differs from the saved workflow.")
 
@@ -121,23 +149,67 @@ async def replay(url: str, profile_path: Path, workflow_id: str | None, logger: 
                     raise ValueError(
                         "The saved intermediate control did not match the application."
                     )
+                page_steps = workflow.steps[start:end]
+                late_steps = [
+                    step for step in page_steps if step.metadata.get("revealed_after_fill")
+                ]
+                early_steps = [
+                    step for step in page_steps if not step.metadata.get("revealed_after_fill")
+                ]
+                late_identities = {
+                    field_identity(FormField.model_validate(step.metadata["field"]))
+                    for step in late_steps
+                }
+                early_fields = {
+                    index: field
+                    for index, field in current.fields.items()
+                    if field_identity(field) not in late_identities
+                }
                 incomplete = await _replay_page(
                     page,
-                    current,
-                    workflow.steps[start:end],
-                    url,
+                    replace(current, fields=early_fields),
+                    early_steps,
+                    application_url,
                     profile_path,
                     profile,
                     cache,
                     logger,
                     metrics,
+                    supplied_context,
                 )
+                if late_steps and not incomplete:
+                    late_fields = {
+                        index: field
+                        for index, field in (await application_fields(page)).items()
+                        if field_identity(field) in late_identities
+                    }
+                    incomplete = await _replay_page(
+                        page,
+                        replace(current, fields=late_fields),
+                        late_steps,
+                        application_url,
+                        profile_path,
+                        profile,
+                        cache,
+                        logger,
+                        metrics,
+                        supplied_context,
+                    )
                 if incomplete:
                     outcome = "incomplete"
                     break
                 if transition is None:
-                    await verify_pre_submit(page, current)
-                    outcome = "verified_pre_submit"
+                    invalid_fields = await verify_pre_submit(page, current)
+                    if invalid_fields:
+                        observed_labels = {
+                            field.label or field.name for field in current.fields.values()
+                        }
+                        metrics["expected_fields"] += len(set(invalid_fields) - observed_labels)
+                        metrics["unanswered_fields"] = invalid_fields
+                        logger.write("pre_submit_invalid", {"fields": invalid_fields})
+                        outcome = "incomplete"
+                    else:
+                        outcome = "verified_pre_submit"
                     break
                 metrics["actions"] += 1
                 logger.write(
@@ -177,6 +249,7 @@ async def _replay_page(
     cache: PrivateAnswerCache,
     logger: RunLogger,
     metrics: dict,
+    supplied_context: dict[str, str],
 ) -> bool:
     live = current.fields
     matches = {}
@@ -188,6 +261,13 @@ async def _replay_page(
             saved.locators.append(primary)
         index = match_field(saved, live)
         key = step.semantic_field
+        if (
+            index is not None
+            and key == PRIVACY_CERTIFICATION_KEY
+            and profile.get(ROUTINE_PRIVACY_APPROVAL_KEY) is True
+            and allows_direct_answer(live[index], ROUTINE_PRIVACY_APPROVAL_KEY)
+        ):
+            key = ROUTINE_PRIVACY_APPROVAL_KEY
         source_keys = step.metadata.get("draft_source_keys", [])
         private_answer = step.metadata.get("uses_private_answer", False)
         if (
@@ -259,7 +339,12 @@ async def _replay_page(
 
     generated = (
         await resolve_generated_answers(
-            private_fields, profile, cache, await job_context(page, url), logger, metrics
+            private_fields,
+            profile,
+            cache,
+            await job_context(page, url, supplied_context),
+            logger,
+            metrics,
         )
         if private_fields
         else {}
@@ -313,12 +398,6 @@ async def _replay_page(
         if not verified:
             raise ValueError(f"Verification failed for saved field {index}.")
         metrics["correct_fields"] += 1
-        if private_answer is not None and private_answer.source_keys:
-            await cache.save(
-                private_answer.cache_key,
-                live[index].label or "",
-                private_answer.value,
-                private_answer.source_keys,
-            )
-
+        if private_answer is not None:
+            await remember_verified(cache, live[index], private_answer)
     return bool(missing or unresolved)

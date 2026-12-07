@@ -1,3 +1,5 @@
+import re
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
@@ -15,13 +17,22 @@ from near_zero_agent.config.settings import settings
 from near_zero_agent.engine.application import (
     FormPage,
     advance_form,
-    application_page,
+    application_fields,
     current_form_page,
+    field_identity,
     load_profile,
+    open_job_application,
     verify_pre_submit,
 )
-from near_zero_agent.engine.generated_answers import job_context, resolve_generated_answers
+from near_zero_agent.engine.generated_answers import (
+    open_question_topic,
+    remember_verified,
+    resolve_generated_answers,
+)
+from near_zero_agent.engine.job_context import job_context, load_job_context
 from near_zero_agent.engine.profile_answers import (
+    DEMOGRAPHIC_CONSENT_KEY,
+    ROUTINE_PRIVACY_APPROVAL_KEY,
     allows_direct_answer,
     can_draft,
     direct_answer,
@@ -41,7 +52,14 @@ from near_zero_agent.models.workflow import (
 from near_zero_agent.observability.run_logger import RunLogger
 
 
-async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
+async def learn(
+    url: str,
+    profile_path: Path,
+    logger: RunLogger,
+    *,
+    baseline: bool = False,
+    job_context_path: Path | None = None,
+) -> dict:
     """Learn and store a verified application flow up to its final control."""
     started = monotonic()
     metrics = {
@@ -60,12 +78,20 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
     }
     outcome = "failed"
     workflow = None
-    store = WorkflowStore(settings.database_path)
-    await store.initialize()
+    application_url = url
+    store = None if baseline else WorkflowStore(settings.database_path)
+    if store is not None:
+        await store.initialize()
     try:
         profile = load_profile(profile_path)
-        cache = PrivateAnswerCache(profile_path, profile)
-        async with application_page(url) as page:
+        supplied_context = load_job_context(job_context_path)
+        cache = None if baseline else PrivateAnswerCache(profile_path, profile)
+        async with open_job_application(url, logger, lookup_overview=not supplied_context) as (
+            page,
+            application_url,
+            posting_context,
+        ):
+            supplied_context = {**posting_context, **supplied_context}
             current = await current_form_page(page)
             platform = urlsplit(page.url).hostname or "unknown"
             steps = []
@@ -75,15 +101,60 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                 metrics["pages"] = page_number
                 logger.write("page_started", {"page": page_number, "control": current.kind})
                 page_steps, unanswered = await _learn_page(
-                    page, current, url, profile_path, profile, cache, logger, metrics
+                    page,
+                    current,
+                    application_url,
+                    profile_path,
+                    profile,
+                    cache,
+                    logger,
+                    metrics,
+                    baseline=baseline,
+                    supplied_context=supplied_context,
                 )
                 steps.extend(page_steps)
+                observed = {field_identity(field) for field in current.fields.values()}
+                revealed = {
+                    index: field
+                    for index, field in (await application_fields(page)).items()
+                    if field.required and field_identity(field) not in observed
+                }
+                if revealed:
+                    logger.write(
+                        "required_fields_revealed", {"page": page_number, "count": len(revealed)}
+                    )
+                    late_steps, late_unanswered = await _learn_page(
+                        page,
+                        replace(current, fields=revealed),
+                        application_url,
+                        profile_path,
+                        profile,
+                        cache,
+                        logger,
+                        metrics,
+                        baseline=baseline,
+                        supplied_context=supplied_context,
+                    )
+                    for step in late_steps:
+                        step.metadata["revealed_after_fill"] = True
+                    steps.extend(late_steps)
+                    unanswered.extend(late_unanswered)
+                    current = replace(current, fields={**current.fields, **revealed})
                 if unanswered:
                     metrics["unanswered_fields"] = unanswered
                     outcome = "incomplete"
                     break
                 if current.kind == "submit":
-                    await verify_pre_submit(page, current)
+                    invalid_fields = await verify_pre_submit(page, current)
+                    if invalid_fields:
+                        observed_labels = {
+                            field.label or field.name for field in current.fields.values()
+                        }
+                        metrics["expected_fields"] += len(set(invalid_fields) - observed_labels)
+                        metrics["unanswered_fields"] = invalid_fields
+                        logger.write("pre_submit_invalid", {"fields": invalid_fields})
+                        outcome = "incomplete"
+                        break
                     if not steps:
                         raise ValueError("No application fields were verified.")
                     workflow = WorkflowTemplate(
@@ -119,7 +190,7 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
                 current = following
     except (PlaywrightError, ValueError) as exc:
         logger.write(
-            "learning_stopped",
+            "baseline_stopped" if baseline else "learning_stopped",
             {
                 "page": metrics["pages"],
                 "reason": str(exc) if type(exc) is ValueError else type(exc).__name__,
@@ -128,18 +199,28 @@ async def learn(url: str, profile_path: Path, logger: RunLogger) -> dict:
         raise
     finally:
         metrics["elapsed_seconds"] = round(monotonic() - started, 3)
-        metrics["workflow_id"] = await store.record_attempt(
-            url=url,
-            attempt_id=logger.run_id,
-            outcome=outcome,
-            actions=metrics["actions"],
-            cost_usd=metrics["cost_usd"],
-            elapsed_seconds=metrics["elapsed_seconds"],
-            log_path=logger.path,
-            workflow=workflow,
-        )
+        if metrics["ai_calls"] == 0:
+            metrics.update(
+                input_tokens=0,
+                output_tokens=0,
+                total_tokens=0,
+                cost_usd=0.0,
+                usage_status="no_model_calls",
+                pricing_status="no_model_calls",
+            )
+        if store is not None:
+            metrics["workflow_id"] = await store.record_attempt(
+                url=application_url,
+                attempt_id=logger.run_id,
+                outcome=outcome,
+                actions=metrics["actions"],
+                cost_usd=metrics["cost_usd"],
+                elapsed_seconds=metrics["elapsed_seconds"],
+                log_path=logger.path,
+                workflow=workflow,
+            )
         metrics["outcome"] = outcome
-        logger.write("learning_completed", metrics)
+        logger.write("baseline_completed" if baseline else "learning_completed", metrics)
     return metrics
 
 
@@ -149,21 +230,39 @@ async def _learn_page(
     url: str,
     profile_path: Path,
     profile: dict[str, str | bool],
-    cache: PrivateAnswerCache,
+    cache: PrivateAnswerCache | None,
     logger: RunLogger,
     metrics: dict,
+    *,
+    baseline: bool,
+    supplied_context: dict[str, str],
 ) -> tuple[list[WorkflowStep], list[str]]:
     fields = current.fields
     required = {index for index, field in fields.items() if field.required}
     observations = []
     ambiguous = set()
     for index, field in fields.items():
+        if (
+            baseline
+            and not field.required
+            and not re.search(
+                r"\b(resume|résumé|cv)\b", f"{field.label or ''} {field.name or ''}", re.IGNORECASE
+            )
+        ):
+            continue
         control = field_locator(page, field)
         if not await is_identifiable(page, field):
             ambiguous.add(index)
             logger.write("field_unmatched", {"field_id": index, "reason": "locator"})
             continue
         field.options = await read_options(page, field, control)
+        explicit = profile_mapping(index, field, profile)
+        if (
+            not baseline
+            and explicit is not None
+            and explicit.profile_key in {DEMOGRAPHIC_CONSENT_KEY, ROUTINE_PRIVACY_APPROVAL_KEY}
+        ):
+            continue
         observations.append(
             {
                 "field_id": index,
@@ -175,16 +274,39 @@ async def _learn_page(
             }
         )
 
-    plan = (
-        await plan_fields(
-            observations,
-            {key: type(value).__name__ for key, value in profile.items()},
-            logger,
-            metrics,
+    context = None
+    portable = {
+        index: field
+        for index, field in fields.items()
+        if index in required and index not in ambiguous and open_question_topic(field)
+    }
+    generated = {}
+    if cache is not None and portable:
+        context = await job_context(page, url, supplied_context)
+        generated = await resolve_generated_answers(
+            portable, profile, cache, context, logger, metrics, generate=False
         )
-        if observations
-        else LearningPlan(mappings=[])
-    )
+        observations = [item for item in observations if item["field_id"] not in generated]
+
+    schema = {key: type(value).__name__ for key, value in profile.items()}
+    if baseline:
+        plan = LearningPlan(mappings=[])
+        for observation in observations:
+            index = observation["field_id"]
+            logger.write(
+                "field_decision_started", {"field_id": index, "label": observation["label"]}
+            )
+            decision = await plan_fields([observation], schema, logger, metrics)
+            if any(mapping.field_id != index for mapping in decision.mappings):
+                logger.write("mappings_rejected", {"field_ids": [index], "reason": "field_scope"})
+                continue
+            plan.mappings.extend(decision.mappings)
+    else:
+        plan = (
+            await plan_fields(observations, schema, logger, metrics)
+            if observations
+            else LearningPlan(mappings=[])
+        )
     mappings = {mapping.field_id: mapping for mapping in plan.mappings}
     logger.write(
         "field_plan",
@@ -214,6 +336,9 @@ async def _learn_page(
         if index in ambiguous:
             rejected.append(index)
         elif key is None and mapping.draft_source_keys:
+            if open_question_topic(fields[index]) is not None:
+                rejected.append(index)
+                continue
             try:
                 answers[index] = draft_answer(fields[index], mapping.draft_source_keys, profile)
             except ValueError:
@@ -232,14 +357,19 @@ async def _learn_page(
         del mappings[index]
     if rejected:
         logger.write("mappings_rejected", {"field_ids": rejected})
-    unresolved = {index: fields[index] for index in sorted(required - mappings.keys() - ambiguous)}
-    generated = (
-        await resolve_generated_answers(
-            unresolved, profile, cache, await job_context(page, url), logger, metrics
+    unresolved = {
+        index: fields[index]
+        for index in sorted(required - mappings.keys() - ambiguous - generated.keys())
+    }
+    if unresolved:
+        context = context or await job_context(page, url, supplied_context)
+        batches = (
+            ({index: field} for index, field in unresolved.items()) if baseline else [unresolved]
         )
-        if unresolved
-        else {}
-    )
+        for batch in batches:
+            generated.update(
+                await resolve_generated_answers(batch, profile, cache, context, logger, metrics)
+            )
     for index, answer in generated.items():
         answers[index] = answer.value
         mappings[index] = FieldMapping(
@@ -294,6 +424,8 @@ async def _learn_page(
                 "action": action,
                 "profile_key": mapping.profile_key,
                 "passed": verified,
+                "label": field.label,
+                "locator": field.locators[0].value,
             },
         )
         if not verified:
@@ -301,13 +433,8 @@ async def _learn_page(
             continue
         metrics["correct_fields"] += 1
         private_answer = generated.get(index)
-        if private_answer is not None and private_answer.source_keys:
-            await cache.save(
-                private_answer.cache_key,
-                field.label or "",
-                private_answer.value,
-                private_answer.source_keys,
-            )
+        if cache is not None and private_answer is not None:
+            await remember_verified(cache, field, private_answer)
         candidate = field.locators[0]
         steps.append(
             WorkflowStep(

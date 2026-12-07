@@ -17,10 +17,10 @@ class PrivateAnswerCache:
         self.path = profile_path.with_name(profile_path.name + ".answers.sqlite3")
         self.profile_digest = _fingerprint(profile)
 
-    def key(self, context: dict[str, str], field: FormField) -> str:
+    def key(self, context: dict[str, str], field: FormField, *, policy: int = 2) -> str:
         return _fingerprint(
             {
-                "policy": 2,
+                "policy": policy,
                 "profile": self.profile_digest,
                 "context": {**context, "url": application_key(context["url"])},
                 "question": " ".join((field.label or "").casefold().split()),
@@ -28,6 +28,9 @@ class PrivateAnswerCache:
                 "options": sorted(field.options),
             }
         )
+
+    def portable_key(self, topic: str) -> str:
+        return _fingerprint({"policy": 2, "profile": self.profile_digest, "topic": topic})
 
     async def load(self, key: str) -> str | bool | None:
         if not self.path.is_file():

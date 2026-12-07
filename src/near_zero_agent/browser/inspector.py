@@ -32,8 +32,11 @@ async def inspect_page(page: Page) -> PageSnapshot:
           const aria = el.getAttribute('aria-label');
           const uploadGroup = el.type === 'file' ? el.closest('[role="group"], fieldset') : null;
           const uploadLabel = uploadGroup?.querySelector('legend, label')?.innerText;
+          const fileUi = el.type === 'file' && el.getAttribute('data-ui') === 'resume' ? 'resume' : null;
           const fileLabel = uploadLabel && !/^attach$/i.test(uploadLabel.trim())
-            ? uploadLabel.trim() : (el.type === 'file' && el.id ? el.id.replaceAll('_', ' ') : null);
+            ? uploadLabel.trim() : (fileUi || (el.type === 'file' && el.id
+              ? el.id.replaceAll('_', ' ') : null));
+          const fileSelector = fileUi ? 'input[type=file][data-ui="' + CSS.escape(fileUi) + '"]' : null;
           const labelledBy = el.getAttribute('aria-labelledby');
           const labelledText = labelledBy ? labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' ').trim() : '';
           const options = radios.length
@@ -45,7 +48,7 @@ async def inspect_page(page: Page) -> PageSnapshot:
           const adjacentLabel = !radios.length && preceding?.endsWith('✱') ? preceding : null;
           return {
             tag: el.tagName.toLowerCase(), type: el.tagName === 'INPUT' ? el.type : (el.getAttribute('type') || el.tagName.toLowerCase()),
-            id, nameSelector: nameSelector ? formSelector + nameSelector : null, name: el.getAttribute('name'), placeholder: el.getAttribute('placeholder'),
+            id, fileSelector, nameSelector: nameSelector ? formSelector + nameSelector : null, name: el.getAttribute('name'), placeholder: el.getAttribute('placeholder'),
             label: question || fileLabel || labels[0] || aria || labelledText || adjacentLabel || null,
             role: radios.length ? 'radio_group' : el.getAttribute('role'),
             required: Boolean((radios.length ? radios.some(r => r.required) : el.required)
@@ -58,7 +61,9 @@ async def inspect_page(page: Page) -> PageSnapshot:
     fields: list[FormField] = []
     for item in data:
         locators: list[LocatorCandidate] = []
-        if item.get("id") and item.get("role") != "radio_group":
+        if item.get("fileSelector"):
+            locators.append(LocatorCandidate(strategy="css", value=item["fileSelector"]))
+        if item.get("id") and item.get("role") != "radio_group" and not item.get("fileSelector"):
             locators.append(LocatorCandidate(strategy="css", value=item["id"]))
         if item.get("nameSelector"):
             locators.append(LocatorCandidate(strategy="css", value=item["nameSelector"]))

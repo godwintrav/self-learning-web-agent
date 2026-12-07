@@ -89,10 +89,37 @@ async def fill_and_verify(
         )
         if answer == "Eastern Time" and mapping.profile_key == "time_zone" and "EST" in options:
             answer = "EST"
-        if options.count(answer) != 1:
+        matches = [
+            index for index, option in enumerate(options) if option.casefold() == answer.casefold()
+        ]
+        if len(matches) != 1:
             return False
-        selected = control.nth(options.index(answer))
-        await selected.check()
+        selected = control.nth(matches[0])
+        if await selected.get_attribute("aria-hidden") == "true":
+            wrapper = selected.locator('xpath=ancestor::*[@role="radio"][1]')
+            label = selected.locator("xpath=ancestor::label[1]")
+            if await wrapper.count() == 1:
+                await wrapper.click()
+                # Some custom widgets update ARIA state before the native answer.
+                if (
+                    not await selected.is_checked()
+                    and await wrapper.get_attribute("aria-checked") == "true"
+                ):
+                    option_text = wrapper.get_by_text(options[matches[0]], exact=True)
+                    if await option_text.count() == 1:
+                        await option_text.click()
+            elif await label.count() == 1:
+                await label.click()
+            else:
+                return False
+            try:
+                await selected.and_(page.locator(":checked")).wait_for(
+                    state="attached", timeout=2000
+                )
+            except PlaywrightTimeout:
+                return False
+        else:
+            await selected.check()
         return await selected.is_checked()
 
     location = (

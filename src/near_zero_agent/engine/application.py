@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from playwright.async_api import Locator, Page, Request, Route
 from playwright.async_api import TimeoutError as PlaywrightTimeout
@@ -15,7 +15,10 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 from near_zero_agent.browser.controller import open_page
 from near_zero_agent.browser.inspector import inspect_page
 from near_zero_agent.config.settings import settings
+from near_zero_agent.engine.job_context import job_context
+from near_zero_agent.engine.profile_answers import add_rate_equivalents
 from near_zero_agent.models.page import FormField
+from near_zero_agent.observability.run_logger import RunLogger
 
 
 def load_profile(path: Path) -> dict[str, str | bool]:
@@ -27,6 +30,7 @@ def load_profile(path: Path) -> dict[str, str | bool]:
     first, last = profile.get("first_name"), profile.get("last_name")
     if "full_name" not in profile and isinstance(first, str) and isinstance(last, str):
         profile["full_name"] = f"{first.strip()} {last.strip()}".strip()
+    add_rate_equivalents(profile)
     return profile
 
 
@@ -69,7 +73,7 @@ async def _read_only(route: Route) -> None:
 @asynccontextmanager
 async def application_page(url: str) -> AsyncIterator[Page]:
     async with open_page(headless=settings.headless) as page:
-        await page.route("**/*", _read_only)
+        await page.context.route("**/*", _read_only)
         response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         if response is None or not response.ok:
             raise ValueError("The application page could not be opened.")
@@ -88,8 +92,17 @@ async def application_fields(page: Page) -> dict[int, FormField]:
     }
 
 
+def field_identity(field: FormField) -> tuple[str, str, str]:
+    locator = field.locators[0].value if field.locators else ""
+    return field.input_type, field.label or field.name or "", locator
+
+
 _SUBMIT = re.compile(r"^(submit application|submit)$", re.IGNORECASE)
 _NEXT = re.compile(r"^(next|next step|continue)$", re.IGNORECASE)
+_APPLY = re.compile(
+    r"^(apply|apply now|apply for this job|apply for this position)$", re.IGNORECASE
+)
+_OVERVIEW = re.compile(r"^(overview|job description|job details|back to job)$", re.IGNORECASE)
 
 
 @dataclass
@@ -126,6 +139,140 @@ def _visible_controls(page: Page, name: re.Pattern[str]) -> Locator:
     )
 
 
+def _public_destination(base: str, href: str) -> str | None:
+    target = urljoin(base, href)
+    parts = urlsplit(target)
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.username
+        or parts.password
+    ):
+        return None
+    return target
+
+
+def _posting_details(context: dict[str, str]) -> dict[str, str]:
+    details = {
+        key: context[key]
+        for key in ("company", "role", "country", "description")
+        if context.get(key, "").strip()
+    }
+    if context.get("heading") and "role" not in details:
+        details["role"] = context["heading"]
+    return details
+
+
+async def _posting_context(page: Page, url: str) -> dict[str, str]:
+    # An Apply link can render before a client-side posting has hydrated.
+    try:
+        await page.wait_for_function(
+            """() => {
+              const text = [...document.querySelectorAll('main p, article p')]
+                .some(node => !node.closest('form') && (node.innerText || '').trim().length >= 25);
+              const structured = [...document.querySelectorAll('script[type="application/ld+json"]')]
+                .some(node => node.textContent.includes('"JobPosting"'));
+              return text || structured;
+            }""",
+            timeout=4000,
+        )
+    except PlaywrightTimeout:
+        pass
+    return _posting_details(await job_context(page, url))
+
+
+async def _overview_context(page: Page) -> dict[str, str]:
+    location = urlsplit(page.url)
+    path = location.path.rstrip("/")
+    parent, _, suffix = path.rpartition("/")
+    if suffix not in {"apply", "application"} or not parent:
+        return {}
+    links = page.get_by_role("link", name=_OVERVIEW).filter(visible=True)
+    present = await links.evaluate_all("(links) => links.map(link => link.getAttribute('href'))")
+    same_posting = [
+        target
+        for href in present
+        if href
+        and (target := _public_destination(page.url, href))
+        and urlsplit(target)[:2] == location[:2]
+        and urlsplit(target).path.rstrip("/") == parent
+    ]
+    target = next(
+        iter(same_posting),
+        urlunsplit((location.scheme, location.netloc, parent, location.query, "")),
+    )
+    overview = await page.context.new_page()
+    try:
+        response = await overview.goto(target, wait_until="domcontentloaded", timeout=5000)
+        resolved = urlsplit(overview.url)
+        if (
+            response is not None
+            and response.ok
+            and resolved[:2] == location[:2]
+            and resolved.path.rstrip("/") == parent
+        ):
+            # A description route must expose an application action for the same posting.
+            await _visible_controls(overview, _APPLY).first.wait_for(timeout=3500)
+            return await _posting_context(overview, target)
+    except PlaywrightTimeout:
+        return {}
+    finally:
+        await overview.close()
+    return {}
+
+
+@asynccontextmanager
+async def open_job_application(
+    url: str, logger: RunLogger, *, lookup_overview: bool = True
+) -> AsyncIterator[tuple[Page, str, dict[str, str]]]:
+    """Resolve an employer posting or direct form to an application and public job context."""
+    async with application_page(url) as page:
+        form_actions = _visible_controls(page, _SUBMIT).or_(_visible_controls(page, _NEXT))
+        apply = _visible_controls(page, _APPLY)
+        try:
+            await form_actions.or_(apply).first.wait_for(timeout=10000)
+        except PlaywrightTimeout as exc:
+            raise ValueError("No application form or public Apply control was found.") from exc
+        if await form_actions.count():
+            description = await _overview_context(page) if lookup_overview else {}
+            if description:
+                logger.write("job_context_discovered", {"source": "overview"})
+            yield page, url, description
+            return
+
+        if await apply.count() != 1:
+            raise ValueError("The posting does not expose a unique public Apply control.")
+        source = urlsplit(page.url)
+        description = await _posting_context(page, url)
+        href = await apply.get_attribute("href")
+        if href and not href.startswith("#"):
+            target = _public_destination(page.url, href)
+            if target is None:
+                raise ValueError("Apply does not point to an HTTP application URL.")
+            response = await page.goto(target, wait_until="domcontentloaded", timeout=15000)
+            if response is None or not response.ok:
+                raise ValueError("The employer application could not be opened.")
+        else:
+            # Apply is an entry action on the public posting. Final Submit remains untouched.
+            await apply.click(timeout=10000)
+            if len(page.context.pages) == 2:
+                page = page.context.pages[-1]
+                page.set_default_timeout(10000)
+        await current_form_page(page)
+        destination = urlsplit(page.url)
+        if source[:2] != destination[:2] and not href:
+            raise ValueError("The posting's Apply button led to an unexpected origin.")
+        logger.write(
+            "job_posting_followed",
+            {
+                "posting_host": source.hostname,
+                "application_host": destination.hostname,
+                "context_fields": sorted(description),
+            },
+        )
+        yield page, page.url, description
+
+
 async def _read_form_page(page: Page) -> FormPage | None:
     final = _visible_controls(page, _SUBMIT)
     onward = _visible_controls(page, _NEXT)
@@ -160,21 +307,29 @@ async def current_form_page(page: Page) -> FormPage:
         )
     except PlaywrightTimeout as exc:
         raise ValueError("No visible Next, Continue, or Submit control was found.") from exc
+    cookies = page.get_by_role("dialog", name=re.compile(r"^cookie consent$", re.IGNORECASE))
+    decline = cookies.get_by_role("button", name=re.compile(r"^decline all$", re.IGNORECASE))
+    if await decline.count() == 1 and await decline.is_visible():
+        await decline.click()
+        await cookies.wait_for(state="hidden", timeout=5000)
     current = await _read_form_page(page)
     if current is None:
         raise ValueError("The application control disappeared before inspection.")
     return current
 
 
-async def _visible_invalid_fields(page: Page) -> int:
-    return await page.locator("form :is(input, textarea, select):invalid:visible").count()
+async def _visible_invalid_fields(page: Page) -> list[str]:
+    return await page.locator("form :is(input, textarea, select):invalid:visible").evaluate_all(
+        """els => els.map(el => el.labels?.[0]?.innerText.trim()
+            || el.getAttribute('aria-label')
+            || el.id || el.name || 'Required form control')"""
+    )
 
 
-async def verify_pre_submit(page: Page, current: FormPage) -> None:
+async def verify_pre_submit(page: Page, current: FormPage) -> list[str]:
     if current.kind != "submit" or not await current.control.is_visible():
         raise ValueError("The expected final Submit control is missing.")
-    if await _visible_invalid_fields(page):
-        raise ValueError("The application did not pass the pre-submit check.")
+    return await _visible_invalid_fields(page)
 
 
 async def advance_form(page: Page, current: FormPage) -> FormPage:
