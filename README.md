@@ -25,6 +25,35 @@ cp .env.example .env
 
 Set `OPENAI_API_KEY` if using OpenAI. For Ollama, start the Ollama service and pull the model configured in `.env`.
 
+## Run in Docker
+
+Build the image from the repository root:
+
+```bash
+docker build -t near-zero-web-agent .
+```
+
+Run a saved workflow using headless Chromium inside the container:
+
+```bash
+docker run --rm --init --shm-size=1g \
+  --user "$(id -u):$(id -g)" \
+  --workdir "$PWD" \
+  --mount "type=bind,src=$PWD/data/profiles,dst=$PWD/data/profiles,readonly" \
+  --mount "type=bind,src=$PWD/data/database,dst=$PWD/data/database" \
+  --mount "type=bind,src=$PWD/logs,dst=$PWD/logs" \
+  near-zero-web-agent replay \
+  'https://job-boards.greenhouse.io/greenhouse/jobs/8214721' \
+  --profile data/profiles/avery.json
+```
+
+The mounts preserve the host paths SQLite stores for imported profiles and
+résumés. Use a known, verified public form for replay. For a model-assisted
+run, change `replay` to `apply` and add `--env-file .env -e HEADLESS=true`
+before the image name. Add `-it` to `docker run` and `--interactive` to
+`nzwa` for terminal questions. Use host Chromium for manual browser sign-in
+and visible browser handoffs.
+
 ## Inspect a page
 
 ```bash
