@@ -164,6 +164,8 @@ def add_rate_equivalents(profile: dict[str, str | bool]) -> None:
 
 def required_answer_scope(field: FormField) -> str | None:
     label = (field.label or "").casefold()
+    if re.search(r"\bpermanent residence\b", label):
+        return "permanent_residence"
     if re.search(r"\bpronouns?\b", label):
         return "pronouns"
     if re.search(r"\b(?:years?|months?)\b", label) and re.search(r"\bexperience\b", label):
@@ -186,6 +188,8 @@ def required_answer_scope(field: FormField) -> str | None:
 
 
 def supports_answer_scope(scope: str | None, key: str) -> bool:
+    if scope == "permanent_residence":
+        return {"permanent", "residence"} <= set(key.split("_"))
     if scope == "experience_duration":
         parts = set(key.split("_"))
         return "experience" in parts and bool({"years", "months"} & parts)

@@ -49,13 +49,25 @@ def normalize(text: str | None) -> str:
     return " ".join(re.findall(r"\w+", value))
 
 
-def match_field(saved: FormField, live: dict[int, FormField]) -> int | None:
+def _profile_link_label(label: str) -> str:
+    matched = re.fullmatch(r"(github|linkedin)(?: profile)?(?: (?:url|link))?", label)
+    return matched[1] if matched else label
+
+
+def match_field(
+    saved: FormField, live: dict[int, FormField], *, profile_link: bool = False
+) -> int | None:
     label = normalize(saved.label)
+    if profile_link:
+        label = _profile_link_label(label)
     candidates = {
         index: field
         for index, field in live.items()
         if field.input_type == saved.input_type
-        and normalize(field.label) == label
+        and (
+            _profile_link_label(normalize(field.label)) if profile_link else normalize(field.label)
+        )
+        == label
         and (label or any(locator in saved.locators for locator in field.locators))
     }
     if len(candidates) == 1:
@@ -71,7 +83,42 @@ def match_field(saved: FormField, live: dict[int, FormField]) -> int | None:
     return located[0] if len(located) == 1 else None
 
 
+class FormDrift(ValueError):
+    """The live form differs from the verified workflow."""
+
+    metrics: dict
+
+
 async def replay(
+    url: str,
+    profile_path: str | Path,
+    workflow_id: str | None,
+    logger: RunLogger,
+    *,
+    job_context_path: Path | None = None,
+    auto_repair: bool = True,
+) -> dict:
+    try:
+        return await _replay_saved(
+            url, profile_path, workflow_id, logger, job_context_path=job_context_path
+        )
+    except FormDrift as exc:
+        if not auto_repair or workflow_id is not None:
+            raise ValueError(str(exc)) from exc
+        # Repair opens a fresh page so partial replay actions cannot affect verification.
+        from near_zero_agent.engine.learn import learn
+
+        return await learn(
+            url,
+            profile_path,
+            logger,
+            repair=True,
+            job_context_path=job_context_path,
+            replay_metrics=exc.metrics,
+        )
+
+
+async def _replay_saved(
     url: str,
     profile_path: str | Path,
     workflow_id: str | None,
@@ -96,6 +143,7 @@ async def replay(
         "pages": 0,
     }
     outcome = "paused"
+    drift = None
     try:
         profiles = ProfileStore(settings.database_path)
         await profiles.initialize()
@@ -144,13 +192,11 @@ async def replay(
                     transitions[page_number - 1] if page_number <= len(transitions) else None
                 )
                 if transition is None and current.kind != "submit":
-                    raise ValueError("Replay found an extra page where it expected final Submit.")
+                    raise FormDrift("Replay found an extra page where it expected final Submit.")
                 if transition is not None and (
                     current.kind != "next" or current.label != transition.control
                 ):
-                    raise ValueError(
-                        "The saved intermediate control did not match the application."
-                    )
+                    raise FormDrift("The saved intermediate control did not match the application.")
                 page_steps = workflow.steps[start:end]
                 late_steps = [
                     step for step in page_steps if step.metadata.get("revealed_after_fill")
@@ -219,13 +265,14 @@ async def replay(
                 )
                 current = await advance_form(page, current)
                 if current.signature != transition.next_signature:
-                    raise ValueError(
-                        "Replay reached a page that differs from the saved transition."
-                    )
+                    raise FormDrift("Replay reached a page that differs from the saved transition.")
                 logger.write(
                     "transition_verified", {"page": page_number, "next_page": page_number + 1}
                 )
                 start = end
+    except FormDrift as exc:
+        drift = exc
+        raise
     except (PlaywrightError, ValueError) as exc:
         logger.write(
             "replay_paused",
@@ -237,7 +284,11 @@ async def replay(
     finally:
         metrics["elapsed_seconds"] = round(monotonic() - started, 3)
         metrics["outcome"] = outcome
-        logger.write("replay_completed", metrics)
+        if drift is not None:
+            drift.metrics = metrics
+            logger.write("replay_form_drift", {**metrics, "reason": str(drift)})
+        else:
+            logger.write("replay_completed", metrics)
     return metrics
 
 
@@ -278,9 +329,8 @@ async def _replay_page(
             or (key not in profile and not source_keys and not private_answer)
         ):
             logger.write("step_unmatched", {"step": number, "profile_key": key})
-            raise ValueError(
-                f"Saved step {number + 1} could not be matched to a field and profile key."
-            )
+            error = FormDrift if index is None or index in matches else ValueError
+            raise error(f"Saved step {number + 1} could not be matched to a field and profile key.")
 
         field = live[index]
         if private_answer:
@@ -309,7 +359,7 @@ async def _replay_page(
         control = field_locator(page, field)
         if not await is_identifiable(page, field):
             logger.write("step_unmatched", {"step": number, "profile_key": key})
-            raise ValueError(f"Saved step {number + 1} matched an ambiguous control.")
+            raise FormDrift(f"Saved step {number + 1} matched an ambiguous control.")
         options = await read_options(page, field, control)
         if saved.options and {normalize(option) for option in options} != {
             normalize(option) for option in saved.options
@@ -322,7 +372,7 @@ async def _replay_page(
                     "reason": "options_changed",
                 },
             )
-            raise ValueError(f"Options changed for saved step {number + 1}.")
+            raise FormDrift(f"Options changed for saved step {number + 1}.")
 
         if private_answer:
             field.options = options
@@ -339,6 +389,11 @@ async def _replay_page(
             ),
         )
 
+    missing = [index for index, field in live.items() if field.required and index not in matches]
+    if missing:
+        logger.write("fields_unmatched", {"field_ids": missing})
+        raise FormDrift("The live form has required fields absent from the saved workflow.")
+
     generated = (
         await resolve_generated_answers(
             private_fields,
@@ -352,13 +407,9 @@ async def _replay_page(
         else {}
     )
     unresolved = private_fields.keys() - generated.keys()
-    missing = [index for index, field in live.items() if field.required and index not in matches]
-    if missing:
-        logger.write("fields_unmatched", {"field_ids": missing})
-        metrics["expected_fields"] += len(missing)
-    if missing or unresolved:
+    if unresolved:
         metrics["unanswered_fields"] = [
-            live[index].label or str(index) for index in sorted(set(missing) | unresolved)
+            live[index].label or str(index) for index in sorted(unresolved)
         ]
 
     for index, (action, answer, mapping) in matches.items():
@@ -402,4 +453,4 @@ async def _replay_page(
         metrics["correct_fields"] += 1
         if private_answer is not None:
             await remember_verified(cache, live[index], private_answer)
-    return bool(missing or unresolved)
+    return bool(unresolved)

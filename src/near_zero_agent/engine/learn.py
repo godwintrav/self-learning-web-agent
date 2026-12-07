@@ -45,6 +45,7 @@ from near_zero_agent.engine.profile_answers import (
     profile_mapping,
     story_intent,
 )
+from near_zero_agent.engine.replay import match_field, normalize
 from near_zero_agent.llm.learning import plan_fields
 from near_zero_agent.memory.private_answers import PrivateAnswerCache
 from near_zero_agent.memory.profiles import ProfileStore
@@ -66,6 +67,9 @@ async def learn(
     logger: RunLogger,
     *,
     baseline: bool = False,
+    repair: bool = False,
+    transfer_from: str | None = None,
+    replay_metrics: dict | None = None,
     job_context_path: Path | None = None,
     answer_prompt: Callable[[FormField], str | bool | None] | None = None,
     browser_handoff: BrowserHandoff | None = None,
@@ -86,6 +90,19 @@ async def learn(
         "actions": 0,
         "pages": 0,
     }
+    if replay_metrics is not None:
+        started -= replay_metrics["elapsed_seconds"]
+        for key in (
+            "ai_calls",
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "usage_status",
+            "pricing_status",
+            "cost_usd",
+        ):
+            metrics[key] = replay_metrics[key]
+        metrics["replay_actions_before_repair"] = replay_metrics["actions"]
     outcome = "failed"
     workflow = None
     application_url = url
@@ -108,6 +125,25 @@ async def learn(
             posting_context,
         ):
             supplied_context = {**posting_context, **supplied_context}
+            saved = None
+            if repair or transfer_from:
+                source_id = transfer_from
+                if source_id is None:
+                    winner = await store.load_winner(application_url)
+                    if winner is None:
+                        raise ValueError("No active workflow to repair. Run learn first.")
+                    source_id = winner[0]
+                saved = await store.load_workflow(source_id)
+                if not saved or not saved.success_count or not saved.steps:
+                    raise ValueError("No verified workflow found for that ID.")
+                if saved.platform != urlsplit(page.url).hostname:
+                    raise ValueError("The saved workflow does not match this application host.")
+                logger.write(
+                    "transfer_started" if transfer_from else "repair_started",
+                    {"source_workflow_id": saved.workflow_id},
+                )
+                metrics["source_workflow_id"] = saved.workflow_id
+                boundaries = [0, *(step.after_step for step in saved.transitions), len(saved.steps)]
             current = await current_form_page(page)
             platform = urlsplit(page.url).hostname or "unknown"
             steps = []
@@ -116,6 +152,11 @@ async def learn(
             for page_number in range(1, settings.max_application_pages + 1):
                 metrics["pages"] = page_number
                 logger.write("page_started", {"page": page_number, "control": current.kind})
+                saved_steps = (
+                    saved.steps[boundaries[page_number - 1] : boundaries[page_number]]
+                    if saved is not None and page_number < len(boundaries)
+                    else []
+                )
                 page_steps, unanswered = await _learn_page(
                     page,
                     current,
@@ -128,6 +169,8 @@ async def learn(
                     baseline=baseline,
                     supplied_context=supplied_context,
                     answer_prompt=answer_prompt,
+                    saved_steps=saved_steps,
+                    transfer=transfer_from is not None,
                 )
                 steps.extend(page_steps)
                 observed = {field_identity(field) for field in current.fields.values()}
@@ -255,6 +298,8 @@ async def _learn_page(
     baseline: bool,
     supplied_context: dict[str, str],
     answer_prompt: Callable[[FormField], str | bool | None] | None,
+    saved_steps: tuple[WorkflowStep, ...] | list[WorkflowStep] = (),
+    transfer: bool = False,
 ) -> tuple[list[WorkflowStep], list[str]]:
     fields = current.fields
     required = {index for index, field in fields.items() if field.required}
@@ -295,6 +340,67 @@ async def _learn_page(
             }
         )
 
+    reused = {}
+    for step in saved_steps:
+        if step.metadata.get("uses_private_answer") or step.metadata.get("revealed_after_fill"):
+            continue
+        if transfer and step.metadata.get("draft_source_keys"):
+            continue
+        if not step.semantic_field and not step.metadata.get("draft_source_keys"):
+            continue
+        saved_field = FormField.model_validate(step.metadata["field"])
+        index = match_field(
+            saved_field,
+            fields,
+            profile_link=transfer and step.semantic_field in {"github_url", "linkedin_url"},
+        )
+        if index is None or index in ambiguous or index in reused:
+            continue
+        field = fields[index]
+        key = step.semantic_field
+        if key and (key not in profile or not allows_direct_answer(field, key)):
+            continue
+        if {normalize(option) for option in saved_field.options} != {
+            normalize(option) for option in field.options
+        }:
+            # Older workflows can omit the dynamic country dropdown's options.
+            country = profile.get("country")
+            if not (
+                transfer
+                and key == "country"
+                and normalize(field.label) == "country"
+                and field.input_type == "combobox"
+                and not saved_field.options
+                and isinstance(country, str)
+                and country.strip()
+                and sum(
+                    bool(re.fullmatch(re.escape(country) + r"(?: +\+\d+)?", option, re.IGNORECASE))
+                    for option in field.options
+                )
+                == 1
+            ):
+                continue
+        reused[index] = FieldMapping(
+            field_id=index,
+            profile_key=key,
+            true_option=step.metadata.get("true_option"),
+            false_option=step.metadata.get("false_option"),
+            draft_source_keys=step.metadata.get("draft_source_keys", []),
+        )
+    if saved_steps:
+        logger.write(
+            "transfer_field_scope" if transfer else "repair_field_scope",
+            {
+                "reused_field_ids": sorted(reused),
+                "unmatched_field_ids": sorted(required - reused.keys()),
+                "reused_mappings": [
+                    {"label": fields[index].label, "profile_key": mapping.profile_key}
+                    for index, mapping in sorted(reused.items())
+                ],
+            },
+        )
+        observations = [item for item in observations if item["field_id"] not in reused]
+
     context = None
     portable = {
         index: field
@@ -319,6 +425,8 @@ async def _learn_page(
         observations = [
             item for item in observations if story_intent(fields[item["field_id"]]) is None
         ]
+    if transfer:
+        logger.write("transfer_model_scope", {"fields": observations})
     schema = {key: type(value).__name__ for key, value in profile.items()}
     if baseline:
         plan = LearningPlan(mappings=[])
@@ -354,8 +462,9 @@ async def _learn_page(
     )
     if len(mappings) != len(plan.mappings) or not mappings.keys() <= fields.keys():
         raise ValueError("The model returned invalid or duplicate mappings.")
+    mappings.update(reused)
     for index, field in fields.items():
-        if index in ambiguous:
+        if index in ambiguous or index in reused:
             continue
         mapping = profile_mapping(index, field, profile)
         if mapping is not None:

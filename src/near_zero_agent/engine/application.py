@@ -140,7 +140,17 @@ async def application_fields(page: Page) -> dict[int, FormField]:
         index: field
         for index, field in enumerate(snapshot.fields)
         if field.locators
-        and (field.required or field.input_type == "file")
+        and (
+            field.required
+            or (
+                field.input_type == "file"
+                and re.search(
+                    r"\b(resume|résumé|cv)\b",
+                    f"{field.label or ''} {field.name or ''}",
+                    re.IGNORECASE,
+                )
+            )
+        )
         and not (field.input_type == "text" and not field.label)
     }
 

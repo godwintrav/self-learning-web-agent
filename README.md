@@ -164,6 +164,29 @@ layout can activate a new workflow revision for the same URL. Earlier
 workflows and attempt records remain available. Final Submit is the
 stopping point in both modes.
 
+## Transfer a workflow to a similar form
+
+Use `nzwa replay <target-url> --profile <profile> --transfer-from <workflow-id>`
+to seed the target from a verified workflow on the same application host. The
+agent checks live fields and options, reuses compatible mappings, and handles
+unmatched questions through the learning pipeline. A successful pre-submit
+check saves a workflow for the target URL. See the [cross-company experiment](december_7_transfer_evidence.md)
+for the answer keys and measured results.
+
+## Repair a changed form
+
+Run `nzwa replay <url> --profile avery` to replay the active workflow. If the form
+has changed, replay automatically opens a fresh page, reuses matching mappings,
+and sends unmatched fields through the learning pipeline. The verified form
+becomes the active revision. If verification fails, the previous winner stays
+active. Use `--no-repair` to stop on drift. An explicit `--workflow-id` pins
+replay to that saved workflow.
+
+Run `uv run python experiments/repair_fixture.py` to reproduce a field rename
+and layout change on a local form. The fixture uses a temporary database,
+the configured model, and separate JSONL logs. It checks that a rejected repair
+leaves the winner in place and that replay after repair uses zero model calls.
+
 ## Measure the AI-every-field baseline
 
 ```bash

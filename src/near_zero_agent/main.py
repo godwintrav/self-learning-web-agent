@@ -140,12 +140,36 @@ def baseline_application(
 def replay_application(
     url: str,
     profile: Annotated[str, typer.Option(help="Profile ID or path to a JSON profile.")],
+    repair: Annotated[
+        bool,
+        typer.Option(
+            "--repair/--no-repair",
+            help="Automatically repair the active workflow when the form changes.",
+        ),
+    ] = True,
+    transfer_from: Annotated[
+        str | None, typer.Option(help="Seed this form from a verified workflow on a similar form.")
+    ] = None,
     workflow_id: Annotated[str | None, typer.Option()] = None,
     job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
 ) -> None:
     """Reuse a verified SQLite workflow in an isolated browser."""
+    if transfer_from:
+        if workflow_id:
+            raise typer.BadParameter("Choose either --transfer-from or --workflow-id.")
+        logger = RunLogger(settings.log_directory, mode="transfer")
+        _run(
+            learn(url, profile, logger, transfer_from=transfer_from, job_context_path=job_context),
+            logger,
+            "Transfer",
+        )
+        return
     logger = RunLogger(settings.log_directory, mode="replay")
-    _run(replay(url, profile, workflow_id, logger, job_context_path=job_context), logger, "Replay")
+    _run(
+        replay(url, profile, workflow_id, logger, job_context_path=job_context, auto_repair=repair),
+        logger,
+        "Replay",
+    )
 
 
 def _run(operation: Coroutine, logger: RunLogger, label: str) -> None:
