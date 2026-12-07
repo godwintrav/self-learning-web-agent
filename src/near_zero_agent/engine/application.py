@@ -52,7 +52,7 @@ async def _read_only(route: Route) -> None:
     if route.request.method in {"GET", "HEAD", "OPTIONS"} or _ashby_form_read(route.request):
         await route.continue_()
     else:
-        await route.abort()
+        await route.abort("blockedbyclient")
 
 
 BrowserHandoff = Callable[[str], bool]
@@ -325,7 +325,7 @@ async def _resume_workday_application(
             "and --interactive."
         )
     await _manual_browser_handoff(page, "workday_application_method", logger, handoff)
-    await current_form_page(page)
+    await current_form_page(page, logger, handoff)
 
 
 @asynccontextmanager
@@ -389,9 +389,9 @@ async def open_job_application(
             if await _workday_apply_options(page).count():
                 await _resume_workday_application(page, logger, handoff)
             else:
-                await current_form_page(page)
+                await current_form_page(page, logger, handoff)
         else:
-            await current_form_page(page)
+            await current_form_page(page, logger, handoff)
         destination = urlsplit(page.url)
         if source[:2] != destination[:2] and not href:
             raise ValueError("The posting's Apply button led to an unexpected origin.")
@@ -431,7 +431,52 @@ async def _read_form_page(page: Page) -> FormPage | None:
     )
 
 
-async def current_form_page(page: Page) -> FormPage:
+async def _dismiss_cookie_banner(
+    page: Page, logger: RunLogger | None, handoff: BrowserHandoff | None
+) -> bool:
+    banner = (
+        page.get_by_role("dialog", name=re.compile(r"cookie", re.IGNORECASE))
+        .or_(
+            page.locator("dialog, [role=dialog], .cookie-consent-modal").filter(
+                has_text=re.compile(
+                    r"cookie (?:consent|choices|preferences)|we use cookies", re.IGNORECASE
+                )
+            )
+        )
+        .filter(visible=True)
+    )
+    if not await banner.count():
+        return False
+    decline = banner.get_by_role(
+        "button",
+        name=re.compile(
+            r"^(?:decline(?: all)?|reject(?: all| non[- ]essential(?: cookies)?)"
+            r"|only (?:necessary|essential) cookies)$",
+            re.IGNORECASE,
+        ),
+    ).filter(visible=True)
+    if await decline.count() == 1:
+        try:
+            await decline.click(timeout=3000)
+            await banner.first.wait_for(state="hidden", timeout=3000)
+        except PlaywrightTimeout:
+            pass
+    if await banner.count():
+        if logger is None or handoff is None or settings.headless:
+            raise ValueError(
+                "A cookie banner is blocking the form. Open a visible interactive run to dismiss it."
+            )
+        await _manual_browser_handoff(page, "cookie_banner", logger, handoff)
+        if await banner.count():
+            raise ValueError("The cookie banner is still visible.")
+    elif logger is not None:
+        logger.write("cookie_banner_dismissed", {"choice": "decline"})
+    return True
+
+
+async def current_form_page(
+    page: Page, logger: RunLogger | None = None, handoff: BrowserHandoff | None = None
+) -> FormPage:
     controls = _visible_controls(page, _SUBMIT).or_(_visible_controls(page, _NEXT))
     if _is_workday(page):
         controls = controls.or_(_workday_account_fields(page))
@@ -440,11 +485,7 @@ async def current_form_page(page: Page) -> FormPage:
     except PlaywrightTimeout as exc:
         raise ValueError("No visible Next, Continue, or Submit control was found.") from exc
     await _check_workday_account(page)
-    cookies = page.get_by_role("dialog", name=re.compile(r"^cookie consent$", re.IGNORECASE))
-    decline = cookies.get_by_role("button", name=re.compile(r"^decline all$", re.IGNORECASE))
-    if await decline.count() == 1 and await decline.is_visible():
-        await decline.click()
-        await cookies.wait_for(state="hidden", timeout=5000)
+    await _dismiss_cookie_banner(page, logger, handoff)
     current = await _read_form_page(page)
     if current is None:
         raise ValueError("The application control disappeared before inspection.")
@@ -452,10 +493,17 @@ async def current_form_page(page: Page) -> FormPage:
 
 
 async def _visible_invalid_fields(page: Page) -> list[str]:
-    return await page.locator("form :is(input, textarea, select):invalid:visible").evaluate_all(
-        """els => els.map(el => el.labels?.[0]?.innerText.trim()
-            || el.getAttribute('aria-label')
-            || el.id || el.name || 'Required form control')"""
+    fields = page.locator("form :is(input, textarea, select):invalid:visible").or_(
+        page.locator("form input[type=checkbox]:required:invalid")
+    )
+    return await fields.evaluate_all(
+        """els => els.filter(el => el.type !== 'checkbox'
+            || (el.checkVisibility() && el.getBoundingClientRect().width > 0)
+            || Array.from(el.labels || []).some(label =>
+                label.checkVisibility() && label.getClientRects().length))
+            .map(el => el.labels?.[0]?.innerText.trim()
+                || el.getAttribute('aria-label')
+                || el.id || el.name || 'Required form control')"""
     )
 
 
@@ -465,36 +513,102 @@ async def verify_pre_submit(page: Page, current: FormPage) -> list[str]:
     return await _visible_invalid_fields(page)
 
 
-async def advance_form(page: Page, current: FormPage) -> FormPage:
+async def advance_form(
+    page: Page,
+    current: FormPage,
+    logger: RunLogger | None = None,
+    handoff: BrowserHandoff | None = None,
+) -> FormPage:
     if current.kind != "next":
         raise ValueError("The current form step has no intermediate control.")
     if await _visible_invalid_fields(page):
         raise ValueError("A required input is invalid on the current form step.")
-    # Recheck the action immediately before clicking in case the live form changed.
-    if await _visible_controls(page, _SUBMIT).count() or await current.control.count() != 1:
-        raise ValueError("The intermediate control changed before navigation.")
-    before_click = await _read_form_page(page)
-    if before_click is None or before_click.kind != "next" or before_click.label != current.label:
-        raise ValueError("The intermediate control changed before navigation.")
     origin = urlsplit(page.url)[:2]
-    await before_click.control.click()
-    deadline = monotonic() + 10
-    while monotonic() < deadline:
-        if urlsplit(page.url)[:2] != origin:
-            raise ValueError("The application navigated to a different origin.")
-        # During document navigation the browser can briefly have no stable DOM.
+    await _dismiss_cookie_banner(page, logger, handoff)
+    for attempt in range(2):
+        # Recheck the action immediately before clicking in case the live form changed.
+        if (
+            urlsplit(page.url)[:2] != origin
+            or await _visible_controls(page, _SUBMIT).count()
+            or await current.control.count() != 1
+        ):
+            raise ValueError("The intermediate control changed before navigation.")
+        before_click = await _read_form_page(page)
+        if (
+            before_click is None
+            or before_click.kind != "next"
+            or before_click.label != current.label
+            or before_click.path != current.path
+        ):
+            raise ValueError("The intermediate control changed before navigation.")
         try:
-            following = await _read_form_page(page)
-        except PlaywrightTimeout:
-            following = None
-        if following is not None:
-            old_fields, new_fields = set(before_click.field_shape), set(following.field_shape)
-            if (
-                following.path != before_click.path
-                or following.headings != before_click.headings
-                or following.kind != before_click.kind
-                or (old_fields - new_fields and new_fields - old_fields)
-            ):
-                return following
-        await page.wait_for_timeout(150)
-    raise ValueError("Next did not produce a verified page transition.")
+            await before_click.control.click(trial=True, timeout=3500)
+            break
+        except PlaywrightTimeout as exc:
+            if logger is not None:
+                logger.write(
+                    "transition_failed", {"reason": "click_timeout", "control": current.label}
+                )
+            if attempt or not await _dismiss_cookie_banner(page, logger, handoff):
+                raise ValueError("The Next control could not be clicked.") from exc
+    if await _visible_controls(page, _SUBMIT).count() or await before_click.control.count() != 1:
+        raise ValueError("The intermediate control changed before navigation.")
+    blocked_methods: set[str] = set()
+
+    def collect_blocked_request(request: Request) -> None:
+        if (
+            (request.failure or "").partition(".")[0] == "net::ERR_BLOCKED_BY_CLIENT"
+            and urlsplit(request.url)[:2] == origin
+            and request.method not in {"GET", "HEAD", "OPTIONS"}
+        ):
+            blocked_methods.add(request.method)
+
+    page.on("requestfailed", collect_blocked_request)
+    try:
+        try:
+            await before_click.control.click(timeout=3500)
+        except PlaywrightTimeout as exc:
+            if logger is not None:
+                logger.write(
+                    "transition_failed",
+                    {"reason": "click_completion_timeout", "control": current.label},
+                )
+            raise ValueError("The Next click did not complete.") from exc
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            if urlsplit(page.url)[:2] != origin:
+                raise ValueError("The application navigated to a different origin.")
+            # During document navigation the browser can briefly have no stable DOM.
+            try:
+                following = await _read_form_page(page)
+            except PlaywrightTimeout:
+                following = None
+            if following is not None:
+                old_fields, new_fields = set(before_click.field_shape), set(following.field_shape)
+                if (
+                    following.path != before_click.path
+                    or following.headings != before_click.headings
+                    or following.kind != before_click.kind
+                    or (old_fields - new_fields and new_fields - old_fields)
+                ):
+                    return following
+            await page.wait_for_timeout(150)
+    finally:
+        page.remove_listener("requestfailed", collect_blocked_request)
+    if blocked_methods:
+        if logger is not None:
+            logger.write(
+                "transition_failed",
+                {
+                    "reason": "read_only_request_blocked",
+                    "control": current.label,
+                    "methods": sorted(blocked_methods),
+                },
+            )
+        raise ValueError(
+            "The page stayed on the same step after Next. The dry-run browser "
+            "blocked a request to the application site during the transition."
+        )
+    if logger is not None:
+        logger.write("transition_failed", {"reason": "no_page_change", "control": current.label})
+    raise ValueError("Next was clicked, but the application did not change pages.")

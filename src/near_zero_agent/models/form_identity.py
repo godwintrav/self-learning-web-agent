@@ -5,6 +5,16 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from near_zero_agent.models.workflow import WorkflowTemplate
 
 
+def platform_hosts(host: str) -> tuple[str, ...]:
+    for hosts in (
+        ("boards.greenhouse.io", "job-boards.greenhouse.io"),
+        ("jobs.lever.co", "jobs.eu.lever.co"),
+    ):
+        if host in hosts:
+            return hosts
+    return (host,)
+
+
 def application_key(url: str) -> str:
     parts = urlsplit(url)
     tracking = {"gh_src", "gclid", "fbclid", "li_fat_id"}

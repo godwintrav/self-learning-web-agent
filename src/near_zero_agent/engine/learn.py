@@ -1,11 +1,11 @@
-import asyncio
 import re
-from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 
+from openai import OpenAIError
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 
@@ -27,13 +27,14 @@ from near_zero_agent.engine.application import (
     verify_pre_submit,
 )
 from near_zero_agent.engine.generated_answers import (
-    ResolvedAnswer,
+    AnswerPrompt,
     open_question_topic,
+    prompt_required_answer,
     remember_verified,
     resolve_generated_answers,
 )
 from near_zero_agent.engine.job_context import job_context, load_job_context
-from near_zero_agent.engine.manual_answers import CHOICES, SUPPORTED, valid_manual_answer
+from near_zero_agent.engine.manual_answers import CHOICES, SUPPORTED
 from near_zero_agent.engine.profile_answers import (
     DEMOGRAPHIC_CONSENT_KEY,
     ROUTINE_PRIVACY_APPROVAL_KEY,
@@ -50,6 +51,8 @@ from near_zero_agent.llm.learning import plan_fields
 from near_zero_agent.memory.private_answers import PrivateAnswerCache
 from near_zero_agent.memory.profiles import ProfileStore
 from near_zero_agent.memory.store import WorkflowStore
+from near_zero_agent.models.field_semantics import is_terms_agreement
+from near_zero_agent.models.form_identity import platform_hosts
 from near_zero_agent.models.page import FormField
 from near_zero_agent.models.workflow import (
     FieldMapping,
@@ -69,9 +72,12 @@ async def learn(
     baseline: bool = False,
     repair: bool = False,
     transfer_from: str | None = None,
+    auto_transfer: bool = False,
+    allow_new_workflow: bool = False,
+    opened_application: tuple[Page, str, dict[str, str]] | None = None,
     replay_metrics: dict | None = None,
     job_context_path: Path | None = None,
-    answer_prompt: Callable[[FormField], str | bool | None] | None = None,
+    answer_prompt: AnswerPrompt | None = None,
     browser_handoff: BrowserHandoff | None = None,
 ) -> dict:
     """Learn and store a verified application flow up to its final control."""
@@ -102,7 +108,8 @@ async def learn(
             "cost_usd",
         ):
             metrics[key] = replay_metrics[key]
-        metrics["replay_actions_before_repair"] = replay_metrics["actions"]
+        if repair:
+            metrics["replay_actions_before_repair"] = replay_metrics["actions"]
     outcome = "failed"
     workflow = None
     application_url = url
@@ -117,15 +124,34 @@ async def learn(
         cache = (
             None if baseline else PrivateAnswerCache(settings.database_path, profile_id, profile)
         )
-        async with open_job_application(
-            url, logger, lookup_overview=not supplied_context, handoff=browser_handoff
-        ) as (
-            page,
-            application_url,
-            posting_context,
+        browser = (
+            nullcontext(opened_application)
+            if opened_application is not None
+            else open_job_application(
+                url, logger, lookup_overview=not supplied_context, handoff=browser_handoff
+            )
+        )
+        async with (
+            browser as (
+                page,
+                application_url,
+                posting_context,
+            )
         ):
             supplied_context = {**posting_context, **supplied_context}
+            current = await current_form_page(page, logger, browser_handoff)
+            platform = urlsplit(page.url).hostname or "unknown"
             saved = None
+            if auto_transfer:
+                saved = await _select_transfer_source(
+                    page, current, platform, store, profile, logger
+                )
+                if saved is not None:
+                    transfer_from = saved.workflow_id
+                elif allow_new_workflow:
+                    logger.write("learning_new_form", {"reason": "no_compatible_workflow"})
+                else:
+                    raise ValueError("No compatible saved workflow for this form. Run learn first.")
             if repair or transfer_from:
                 source_id = transfer_from
                 if source_id is None:
@@ -133,10 +159,12 @@ async def learn(
                     if winner is None:
                         raise ValueError("No active workflow to repair. Run learn first.")
                     source_id = winner[0]
-                saved = await store.load_workflow(source_id)
+                if saved is None:
+                    saved = await store.load_workflow(source_id)
                 if not saved or not saved.success_count or not saved.steps:
                     raise ValueError("No verified workflow found for that ID.")
-                if saved.platform != urlsplit(page.url).hostname:
+                compatible_hosts = platform_hosts(platform) if transfer_from else (platform,)
+                if saved.platform not in compatible_hosts:
                     raise ValueError("The saved workflow does not match this application host.")
                 logger.write(
                     "transfer_started" if transfer_from else "repair_started",
@@ -144,8 +172,6 @@ async def learn(
                 )
                 metrics["source_workflow_id"] = saved.workflow_id
                 boundaries = [0, *(step.after_step for step in saved.transitions), len(saved.steps)]
-            current = await current_form_page(page)
-            platform = urlsplit(page.url).hostname or "unknown"
             steps = []
             transitions = []
             seen = {current.signature}
@@ -234,7 +260,7 @@ async def learn(
                 logger.write(
                     "transition_attempted", {"page": page_number, "control": current.label}
                 )
-                following = await advance_form(page, current)
+                following = await advance_form(page, current, logger, browser_handoff)
                 if following.signature in seen:
                     raise ValueError("The application returned to a previously visited step.")
                 transitions.append(
@@ -285,61 +311,13 @@ async def learn(
     return metrics
 
 
-async def _learn_page(
-    page: Page,
-    current: FormPage,
-    url: str,
-    profile_path: Path,
+def _reuse_mappings(
+    saved_steps: tuple[WorkflowStep, ...] | list[WorkflowStep],
+    fields: dict[int, FormField],
     profile: dict[str, str | bool],
-    cache: PrivateAnswerCache | None,
-    logger: RunLogger,
-    metrics: dict,
     *,
-    baseline: bool,
-    supplied_context: dict[str, str],
-    answer_prompt: Callable[[FormField], str | bool | None] | None,
-    saved_steps: tuple[WorkflowStep, ...] | list[WorkflowStep] = (),
-    transfer: bool = False,
-) -> tuple[list[WorkflowStep], list[str]]:
-    fields = current.fields
-    required = {index for index, field in fields.items() if field.required}
-    observations = []
-    ambiguous = set()
-    for index, field in fields.items():
-        if (
-            baseline
-            and not field.required
-            and not re.search(
-                r"\b(resume|résumé|cv)\b", f"{field.label or ''} {field.name or ''}", re.IGNORECASE
-            )
-        ):
-            continue
-        control = field_locator(page, field)
-        if not await is_identifiable(page, field):
-            ambiguous.add(index)
-            logger.write("field_unmatched", {"field_id": index, "reason": "locator"})
-            continue
-        field.options = await read_options(page, field, control)
-        explicit = profile_mapping(index, field, profile)
-        if not baseline and is_future_opportunities_retention(field):
-            continue
-        if (
-            not baseline
-            and explicit is not None
-            and explicit.profile_key in {DEMOGRAPHIC_CONSENT_KEY, ROUTINE_PRIVACY_APPROVAL_KEY}
-        ):
-            continue
-        observations.append(
-            {
-                "field_id": index,
-                "label": field.label or field.name,
-                "type": field.input_type,
-                "required": field.required,
-                "options": field.options,
-                "allows_draft": can_draft(field),
-            }
-        )
-
+    transfer: bool,
+) -> dict[int, FieldMapping]:
     reused = {}
     for step in saved_steps:
         if step.metadata.get("uses_private_answer") or step.metadata.get("revealed_after_fill"):
@@ -349,12 +327,14 @@ async def _learn_page(
         if not step.semantic_field and not step.metadata.get("draft_source_keys"):
             continue
         saved_field = FormField.model_validate(step.metadata["field"])
+        if transfer and not normalize(saved_field.label):
+            continue
         index = match_field(
             saved_field,
             fields,
             profile_link=transfer and step.semantic_field in {"github_url", "linkedin_url"},
         )
-        if index is None or index in ambiguous or index in reused:
+        if index is None or index in reused:
             continue
         field = fields[index]
         key = step.semantic_field
@@ -387,6 +367,119 @@ async def _learn_page(
             false_option=step.metadata.get("false_option"),
             draft_source_keys=step.metadata.get("draft_source_keys", []),
         )
+    return reused
+
+
+async def _select_transfer_source(
+    page: Page,
+    current: FormPage,
+    host: str,
+    store: WorkflowStore,
+    profile: dict[str, str | bool],
+    logger: RunLogger,
+) -> WorkflowTemplate | None:
+    candidates = await store.load_platform_winners(host)
+    fields = {}
+    if candidates:
+        for index, field in current.fields.items():
+            if await is_identifiable(page, field):
+                field.options = await read_options(page, field, field_locator(page, field))
+                fields[index] = field
+
+    best = None
+    best_score = (0, 0, 0)
+    for workflow in candidates:
+        if not workflow.success_count or not workflow.steps:
+            continue
+        first_page = (
+            workflow.steps[: workflow.transitions[0].after_step]
+            if workflow.transitions
+            else workflow.steps
+        )
+        matches = _reuse_mappings(first_page, fields, profile, transfer=True)
+        required_matches = sum(fields[index].required for index in matches)
+        if not required_matches:
+            continue
+        score = (required_matches, len(matches), -(len(first_page) - len(matches)))
+        logger.write(
+            "transfer_candidate_scored",
+            {
+                "workflow_id": workflow.workflow_id,
+                "required_matches": required_matches,
+                "matched_fields": len(matches),
+                "unmatched_source_fields": -score[2],
+            },
+        )
+        if score > best_score:
+            best = workflow
+            best_score = score
+
+    if best is not None:
+        logger.write("transfer_source_selected", {"workflow_id": best.workflow_id})
+    return best
+
+
+async def _learn_page(
+    page: Page,
+    current: FormPage,
+    url: str,
+    profile_path: Path,
+    profile: dict[str, str | bool],
+    cache: PrivateAnswerCache | None,
+    logger: RunLogger,
+    metrics: dict,
+    *,
+    baseline: bool,
+    supplied_context: dict[str, str],
+    answer_prompt: AnswerPrompt | None,
+    saved_steps: tuple[WorkflowStep, ...] | list[WorkflowStep] = (),
+    transfer: bool = False,
+) -> tuple[list[WorkflowStep], list[str]]:
+    fields = current.fields
+    required = {index for index, field in fields.items() if field.required}
+    observations = []
+    ambiguous = set()
+    for index, field in fields.items():
+        if (
+            baseline
+            and not field.required
+            and not re.search(
+                r"\b(resume|résumé|cv)\b", f"{field.label or ''} {field.name or ''}", re.IGNORECASE
+            )
+        ):
+            continue
+        control = field_locator(page, field)
+        if not await is_identifiable(page, field):
+            ambiguous.add(index)
+            logger.write("field_unmatched", {"field_id": index, "reason": "locator"})
+            continue
+        field.options = await read_options(page, field, control)
+        explicit = profile_mapping(index, field, profile)
+        if not baseline and (is_future_opportunities_retention(field) or is_terms_agreement(field)):
+            continue
+        if (
+            not baseline
+            and explicit is not None
+            and explicit.profile_key in {DEMOGRAPHIC_CONSENT_KEY, ROUTINE_PRIVACY_APPROVAL_KEY}
+        ):
+            continue
+        observations.append(
+            {
+                "field_id": index,
+                "label": field.label or field.name,
+                "type": field.input_type,
+                "required": field.required,
+                "options": field.options,
+                "allows_draft": can_draft(field),
+            }
+        )
+
+    reused = _reuse_mappings(
+        saved_steps,
+        {index: field for index, field in fields.items() if index not in ambiguous},
+        profile,
+        transfer=transfer,
+    )
     if saved_steps:
         logger.write(
             "transfer_field_scope" if transfer else "repair_field_scope",
@@ -441,11 +534,14 @@ async def _learn_page(
                 continue
             plan.mappings.extend(decision.mappings)
     else:
-        plan = (
-            await plan_fields(observations, schema, logger, metrics)
-            if observations
-            else LearningPlan(mappings=[])
-        )
+        plan = LearningPlan(mappings=[])
+        if observations:
+            try:
+                plan = await plan_fields(observations, schema, logger, metrics)
+            except (OpenAIError, ValueError) as exc:
+                if answer_prompt is None:
+                    raise
+                logger.write("field_planning_unavailable", {"error_type": type(exc).__name__})
     mappings = {mapping.field_id: mapping for mapping in plan.mappings}
     logger.write(
         "field_plan",
@@ -564,32 +660,20 @@ async def _learn_page(
                 if not field.options:
                     unanswered.append(label)
                     continue
-            intent = story_intent(field)
-            logger.write("required_answer_prompted", {"field_id": index, "type": field.input_type})
-            response = await asyncio.to_thread(answer_prompt, field)
-            if not valid_manual_answer(field, response):
+            confirmed = await prompt_required_answer(
+                index, field, answer_prompt, cache, context, logger
+            )
+            if confirmed is None:
                 unanswered.append(label)
                 continue
-            key = (
-                cache.story_key(intent, user_supplied=True)
-                if intent
-                else cache.manual_key(context, field)
-            )
-            generated[index] = ResolvedAnswer(
-                response,
-                key,
-                [],
-                story_intent=intent,
-                user_supplied=True,
-            )
-            answers[index] = response
+            generated[index] = confirmed
+            answers[index] = confirmed.value
             mappings[index] = FieldMapping(
                 field_id=index,
                 profile_key="resume_path" if field.input_type == "file" else None,
                 true_option=None,
                 false_option=None,
             )
-            logger.write("required_answer_confirmed", {"field_id": index})
         mapping = mappings[index]
         actions = {
             "checkbox": "check",

@@ -21,3 +21,12 @@ def is_privacy_notice_ack(field: FormField) -> bool:
         _PRIVACY_ACK.search(label.strip())
         and not re.search(r"\b(consent|marketing|recording|sharing)\b", label, re.IGNORECASE)
     )
+
+
+def is_terms_agreement(field: FormField) -> bool:
+    return field.input_type == "checkbox" and bool(
+        re.search(
+            r"\b(?:agree|accept)\b.{0,60}\bterms (?:and conditions|of (?:use|service))\b",
+            " ".join((field.label or "").casefold().split()),
+        )
+    )

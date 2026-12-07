@@ -11,7 +11,11 @@ async def inspect_page(page: Page) -> PageSnapshot:
         """elements => elements.filter(el => {
           const style = window.getComputedStyle(el);
           const rect = el.getBoundingClientRect();
-          return (el.type === 'file' && !el.disabled && el.parentElement?.checkVisibility()) || (style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0);
+          const labeledCheckbox = el.type === 'checkbox' && (el.required
+            || el.getAttribute('aria-required') === 'true') && !el.disabled
+            && Array.from(el.labels || []).some(label =>
+              label.checkVisibility() && label.getClientRects().length && label.innerText.trim());
+          return labeledCheckbox || (el.type === 'file' && !el.disabled && el.parentElement?.checkVisibility()) || (style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0);
         }).flatMap((el, _, visible) => {
           const checkboxGroup = el.type === 'checkbox'
             ? el.closest('[role="group"][aria-labelledby]') : null;

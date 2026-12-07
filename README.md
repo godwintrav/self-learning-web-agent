@@ -33,6 +33,20 @@ uv run nzwa inspect https://example.com
 
 The browser runs in its own Playwright-managed Chromium instance. Use only test accounts and test data.
 
+## Fill a job application
+
+```bash
+HEADLESS=false uv run nzwa apply '<job-url>' --profile avery --interactive
+```
+
+`apply` replays a known posting, repairs a changed form, or picks a compatible
+workflow from the same ATS. If it finds no compatible workflow, it learns the
+form from scratch. It stops before final Submit.
+
+Use `--interactive` to answer unsupported required questions in the terminal.
+Confirmed answers are saved privately after browser verification and reused
+when applicable. You can also use this flag with `learn` or `replay`.
+
 ## Learn an application
 
 ```bash
@@ -166,11 +180,13 @@ stopping point in both modes.
 
 ## Transfer a workflow to a similar form
 
-Use `nzwa replay <target-url> --profile <profile> --transfer-from <workflow-id>`
-to seed the target from a verified workflow on the same application host. The
-agent checks live fields and options, reuses compatible mappings, and handles
-unmatched questions through the learning pipeline. A successful pre-submit
-check saves a workflow for the target URL. See the [cross-company experiment](december_7_transfer_evidence.md)
+Run `nzwa replay <target-url> --profile <profile>`. When the posting has no saved
+winner, replay ranks verified workflows from the same ATS by compatible fields
+and options on the first page. Greenhouse candidates can come from other
+companies' boards. Replay verifies reused mappings and sends remaining fields
+through the learning pipeline. A successful pre-submit check saves a workflow
+for the target URL. Use `--transfer-from <workflow-id>` to choose a specific
+source. If no compatible source exists, run `learn` to start from scratch. See the [cross-company experiment](december_7_transfer_evidence.md)
 for the answer keys and measured results.
 
 ## Repair a changed form

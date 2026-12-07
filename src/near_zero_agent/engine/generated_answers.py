@@ -1,10 +1,12 @@
+import asyncio
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from openai import OpenAIError
 from pydantic import BaseModel
 
-from near_zero_agent.engine.manual_answers import valid_manual_answer
+from near_zero_agent.engine.manual_answers import CHOICES, SUPPORTED, valid_manual_answer
 from near_zero_agent.engine.profile_answers import (
     allows_direct_answer,
     is_future_opportunities_retention,
@@ -15,6 +17,7 @@ from near_zero_agent.engine.profile_answers import (
 )
 from near_zero_agent.llm.learning import structured_call
 from near_zero_agent.memory.private_answers import PrivateAnswerCache
+from near_zero_agent.models.field_semantics import is_terms_agreement
 from near_zero_agent.models.page import FormField
 from near_zero_agent.observability.run_logger import RunLogger
 
@@ -47,6 +50,35 @@ class ResolvedAnswer:
     template: str = ""
     story_intent: str | None = None
     user_supplied: bool = False
+
+
+AnswerPrompt = Callable[[FormField], str | bool | None]
+
+
+async def prompt_required_answer(
+    index: int,
+    field: FormField,
+    prompt: AnswerPrompt,
+    cache: PrivateAnswerCache,
+    context: dict[str, str],
+    logger: RunLogger,
+) -> ResolvedAnswer | None:
+    if not field.required or field.input_type not in SUPPORTED:
+        return None
+    if field.input_type in CHOICES and not field.options:
+        return None
+    logger.write("required_answer_prompted", {"field_id": index, "type": field.input_type})
+    response = await asyncio.to_thread(prompt, field)
+    if not valid_manual_answer(field, response) or (
+        is_terms_agreement(field) and response is not True
+    ):
+        return None
+    intent = story_intent(field)
+    key = (
+        cache.story_key(intent, user_supplied=True) if intent else cache.manual_key(context, field)
+    )
+    logger.write("required_answer_confirmed", {"field_id": index})
+    return ResolvedAnswer(response, key, [], story_intent=intent, user_supplied=True)
 
 
 def open_question_topic(field: FormField) -> str | None:
@@ -104,6 +136,7 @@ def _eligible(field: FormField) -> bool:
     return bool(
         field.label
         and not is_future_opportunities_retention(field)
+        and not is_terms_agreement(field)
         and field.input_type in _SUPPORTED_TYPES
         and (field.input_type not in _CHOICE_TYPES or field.options)
     )

@@ -16,6 +16,7 @@ from near_zero_agent.engine.manual_answers import CHOICES, parse_manual_answer
 from near_zero_agent.engine.replay import replay
 from near_zero_agent.memory.profiles import ProfileStore
 from near_zero_agent.memory.store import WorkflowStore
+from near_zero_agent.models.field_semantics import is_terms_agreement
 from near_zero_agent.models.page import FormField
 from near_zero_agent.observability.run_logger import RunLogger
 
@@ -48,15 +49,44 @@ def import_profile(
     typer.echo(f"Imported profile {profile_id}.")
 
 
+InteractiveOption = Annotated[
+    bool, typer.Option(help="Ask for missing answers and enable visible browser handoffs.")
+]
+
+
+@app.command("apply")
+def apply_application(
+    url: str,
+    profile: Annotated[str, typer.Option(help="Profile ID or path to a JSON profile.")],
+    job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
+    interactive: InteractiveOption = False,
+) -> None:
+    """Replay, transfer, or learn a job application and stop before Submit."""
+    if interactive and not sys.stdin.isatty():
+        raise typer.BadParameter("--interactive requires a terminal.")
+    logger = RunLogger(settings.log_directory, mode="apply")
+    _run(
+        replay(
+            url,
+            profile,
+            None,
+            logger,
+            job_context_path=job_context,
+            auto_learn=True,
+            answer_prompt=_prompt_for_answer if interactive else None,
+            browser_handoff=_prompt_for_browser_handoff if interactive else None,
+        ),
+        logger,
+        "Apply",
+    )
+
+
 @app.command("learn")
 def learn_application(
     url: str,
     profile: Annotated[str, typer.Option(help="Profile ID or path to a JSON profile.")],
     job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
-    interactive: Annotated[
-        bool,
-        typer.Option(help="Ask for missing answers and enable visible browser handoffs."),
-    ] = False,
+    interactive: InteractiveOption = False,
 ) -> None:
     """Learn an application using a local test profile."""
     logger = RunLogger(settings.log_directory, mode="learn")
@@ -82,6 +112,8 @@ def _prompt_for_browser_handoff(reason: str) -> bool:
     elif reason == "workday_application_method":
         typer.echo("In Chromium, choose a Workday application method, such as Apply Manually.")
         typer.echo("Return here once the application form or an account screen is visible.")
+    elif reason == "cookie_banner":
+        typer.echo("In Chromium, dismiss the cookie banner.")
     else:
         typer.echo("In Chromium, complete the site's security check if available.")
     typer.echo("Keep working in the same tab and leave final Submit untouched.")
@@ -94,6 +126,8 @@ def _prompt_for_browser_handoff(reason: str) -> bool:
 def _prompt_for_answer(field: FormField) -> str | bool | None:
     try:
         typer.echo(f"\nRequired answer needed\n{field.label or field.name or 'Unnamed control'}")
+        if is_terms_agreement(field):
+            typer.echo("Review the terms in Chromium before answering.")
         kind = field.input_type
         instruction = {
             "checkbox": "Enter yes or no",
@@ -152,21 +186,43 @@ def replay_application(
     ] = None,
     workflow_id: Annotated[str | None, typer.Option()] = None,
     job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
+    interactive: InteractiveOption = False,
 ) -> None:
     """Reuse a verified SQLite workflow in an isolated browser."""
+    if interactive and not sys.stdin.isatty():
+        raise typer.BadParameter("--interactive requires a terminal.")
+    answer_prompt = _prompt_for_answer if interactive else None
+    browser_handoff = _prompt_for_browser_handoff if interactive else None
     if transfer_from:
         if workflow_id:
             raise typer.BadParameter("Choose either --transfer-from or --workflow-id.")
         logger = RunLogger(settings.log_directory, mode="transfer")
         _run(
-            learn(url, profile, logger, transfer_from=transfer_from, job_context_path=job_context),
+            learn(
+                url,
+                profile,
+                logger,
+                transfer_from=transfer_from,
+                job_context_path=job_context,
+                answer_prompt=answer_prompt,
+                browser_handoff=browser_handoff,
+            ),
             logger,
             "Transfer",
         )
         return
     logger = RunLogger(settings.log_directory, mode="replay")
     _run(
-        replay(url, profile, workflow_id, logger, job_context_path=job_context, auto_repair=repair),
+        replay(
+            url,
+            profile,
+            workflow_id,
+            logger,
+            job_context_path=job_context,
+            auto_repair=repair,
+            answer_prompt=answer_prompt,
+            browser_handoff=browser_handoff,
+        ),
         logger,
         "Replay",
     )

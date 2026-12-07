@@ -87,7 +87,15 @@ async def fill_and_verify(
     if kind == "checkbox":
         if not isinstance(value, bool):
             return False
-        await control.set_checked(value)
+        if await control.is_checked() == value:
+            return True
+        if await control.is_visible():
+            await control.set_checked(value)
+        else:
+            await control.focus()
+            if not await control.evaluate("el => el === document.activeElement"):
+                return False
+            await control.press("Space")
         return await control.is_checked() == value
     if kind == "file":
         if not isinstance(value, str) or mapping.profile_key != "resume_path":

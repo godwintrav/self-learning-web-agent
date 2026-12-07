@@ -2,7 +2,11 @@ from pathlib import Path
 
 import aiosqlite
 
-from near_zero_agent.models.form_identity import application_key, workflow_fingerprints
+from near_zero_agent.models.form_identity import (
+    application_key,
+    platform_hosts,
+    workflow_fingerprints,
+)
 from near_zero_agent.models.page import PageSnapshot
 from near_zero_agent.models.workflow import WorkflowTemplate
 
@@ -160,6 +164,21 @@ class WorkflowStore:
             )
             row = await cursor.fetchone()
         return (row[0], row[1]) if row else None
+
+    async def load_platform_winners(self, host: str) -> list[WorkflowTemplate]:
+        hosts = platform_hosts(host)
+        parameters = ", ".join("?" for _ in hosts)
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                f"""SELECT DISTINCT f.workflow_id, f.workflow_json
+                    FROM workflow_winners w
+                    JOIN workflow_attempts a ON a.attempt_id = w.attempt_id
+                    JOIN workflows f ON f.workflow_id = a.workflow_id
+                    WHERE a.outcome = 'verified_pre_submit' AND f.platform IN ({parameters})
+                    ORDER BY f.workflow_id""",
+                hosts,
+            )
+            return [WorkflowTemplate.model_validate_json(row[1]) for row in await cursor.fetchall()]
 
     async def load_workflow(self, workflow_id: str) -> WorkflowTemplate | None:
         async with aiosqlite.connect(self.database_path) as db:

@@ -6,6 +6,7 @@ from near_zero_agent.models.field_semantics import (
     PRIVACY_NOTICE_KEY,
     is_current_location,
     is_privacy_notice_ack,
+    is_terms_agreement,
 )
 from near_zero_agent.models.page import FormField
 from near_zero_agent.models.workflow import FieldMapping
@@ -204,6 +205,8 @@ def supports_answer_scope(scope: str | None, key: str) -> bool:
 
 def allows_direct_answer(field: FormField, key: str) -> bool:
     """Require an explicitly named answer when the page asks for consent."""
+    if is_terms_agreement(field):
+        return False
     scope = required_answer_scope(field)
     if not supports_answer_scope(scope, key):
         return False

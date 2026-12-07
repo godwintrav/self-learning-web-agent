@@ -16,6 +16,7 @@ from near_zero_agent.browser.form import (
 )
 from near_zero_agent.config.settings import settings
 from near_zero_agent.engine.application import (
+    BrowserHandoff,
     FormPage,
     advance_form,
     application_fields,
@@ -25,6 +26,8 @@ from near_zero_agent.engine.application import (
     verify_pre_submit,
 )
 from near_zero_agent.engine.generated_answers import (
+    AnswerPrompt,
+    prompt_required_answer,
     remember_verified,
     resolve_generated_answers,
 )
@@ -97,10 +100,20 @@ async def replay(
     *,
     job_context_path: Path | None = None,
     auto_repair: bool = True,
+    auto_learn: bool = False,
+    answer_prompt: AnswerPrompt | None = None,
+    browser_handoff: BrowserHandoff | None = None,
 ) -> dict:
     try:
         return await _replay_saved(
-            url, profile_path, workflow_id, logger, job_context_path=job_context_path
+            url,
+            profile_path,
+            workflow_id,
+            logger,
+            job_context_path=job_context_path,
+            auto_learn=auto_learn,
+            answer_prompt=answer_prompt,
+            browser_handoff=browser_handoff,
         )
     except FormDrift as exc:
         if not auto_repair or workflow_id is not None:
@@ -115,6 +128,8 @@ async def replay(
             repair=True,
             job_context_path=job_context_path,
             replay_metrics=exc.metrics,
+            answer_prompt=answer_prompt,
+            browser_handoff=browser_handoff,
         )
 
 
@@ -125,6 +140,9 @@ async def _replay_saved(
     logger: RunLogger,
     *,
     job_context_path: Path | None = None,
+    auto_learn: bool,
+    answer_prompt: AnswerPrompt | None,
+    browser_handoff: BrowserHandoff | None,
 ) -> dict:
     """Reuse a workflow and resolve any private answers missing from this profile cache."""
     started = monotonic()
@@ -144,6 +162,7 @@ async def _replay_saved(
     }
     outcome = "paused"
     drift = None
+    delegated = False
     try:
         profiles = ProfileStore(settings.database_path)
         await profiles.initialize()
@@ -152,7 +171,9 @@ async def _replay_saved(
         store = WorkflowStore(settings.database_path)
         await store.initialize()
         cache = PrivateAnswerCache(settings.database_path, profile_id, profile)
-        async with open_job_application(url, logger, lookup_overview=not supplied_context) as (
+        async with open_job_application(
+            url, logger, lookup_overview=not supplied_context, handoff=browser_handoff
+        ) as (
             page,
             application_url,
             posting_context,
@@ -161,7 +182,22 @@ async def _replay_saved(
             if workflow_id is None:
                 winner = await store.load_winner(application_url)
                 if winner is None:
-                    raise ValueError("No active workflow for this form. Run learn first.")
+                    from near_zero_agent.engine.learn import learn
+
+                    delegated = True
+                    logger.write("transfer_lookup_started", {"reason": "no_active_workflow"})
+                    metrics["elapsed_seconds"] = round(monotonic() - started, 3)
+                    return await learn(
+                        url,
+                        profile_path,
+                        logger,
+                        auto_transfer=True,
+                        allow_new_workflow=auto_learn,
+                        opened_application=(page, application_url, posting_context),
+                        job_context_path=job_context_path,
+                        replay_metrics=metrics,
+                        answer_prompt=answer_prompt,
+                    )
                 workflow_id, attempt_id = winner
                 metrics["workflow_id"] = workflow_id
                 logger.write(
@@ -183,7 +219,7 @@ async def _replay_saved(
             if urlsplit(page.url).hostname != workflow.platform:
                 raise ValueError("The application host differs from the saved workflow.")
 
-            current = await current_form_page(page)
+            current = await current_form_page(page, logger, browser_handoff)
             start = 0
             for page_number, end in enumerate([*boundaries, len(workflow.steps)], 1):
                 metrics["pages"] = page_number
@@ -224,6 +260,7 @@ async def _replay_saved(
                     logger,
                     metrics,
                     supplied_context,
+                    answer_prompt,
                 )
                 if late_steps and not incomplete:
                     late_fields = {
@@ -242,10 +279,21 @@ async def _replay_saved(
                         logger,
                         metrics,
                         supplied_context,
+                        answer_prompt,
                     )
                 if incomplete:
                     outcome = "incomplete"
                     break
+                known_fields = {
+                    field_identity(field) for field in current.fields.values()
+                } | late_identities
+                if any(
+                    field.required and field_identity(field) not in known_fields
+                    for field in (await application_fields(page)).values()
+                ):
+                    raise FormDrift(
+                        "Replay revealed a required field absent from the saved workflow."
+                    )
                 if transition is None:
                     invalid_fields = await verify_pre_submit(page, current)
                     if invalid_fields:
@@ -263,7 +311,7 @@ async def _replay_saved(
                 logger.write(
                     "transition_attempted", {"page": page_number, "control": current.label}
                 )
-                current = await advance_form(page, current)
+                current = await advance_form(page, current, logger, browser_handoff)
                 if current.signature != transition.next_signature:
                     raise FormDrift("Replay reached a page that differs from the saved transition.")
                 logger.write(
@@ -274,12 +322,11 @@ async def _replay_saved(
         drift = exc
         raise
     except (PlaywrightError, ValueError) as exc:
-        logger.write(
-            "replay_paused",
-            {
-                "reason": str(exc) if type(exc) is ValueError else type(exc).__name__,
-            },
-        )
+        if not delegated:
+            logger.write(
+                "replay_paused",
+                {"reason": str(exc) if type(exc) is ValueError else type(exc).__name__},
+            )
         raise
     finally:
         metrics["elapsed_seconds"] = round(monotonic() - started, 3)
@@ -287,7 +334,7 @@ async def _replay_saved(
         if drift is not None:
             drift.metrics = metrics
             logger.write("replay_form_drift", {**metrics, "reason": str(drift)})
-        else:
+        elif not delegated:
             logger.write("replay_completed", metrics)
     return metrics
 
@@ -303,6 +350,7 @@ async def _replay_page(
     logger: RunLogger,
     metrics: dict,
     supplied_context: dict[str, str],
+    answer_prompt: AnswerPrompt | None,
 ) -> bool:
     live = current.fields
     matches = {}
@@ -323,39 +371,24 @@ async def _replay_page(
             key = ROUTINE_PRIVACY_APPROVAL_KEY
         source_keys = step.metadata.get("draft_source_keys", [])
         private_answer = step.metadata.get("uses_private_answer", False)
-        if (
-            index is None
-            or index in matches
-            or (key not in profile and not source_keys and not private_answer)
-        ):
+        if index is None or index in matches:
             logger.write("step_unmatched", {"step": number, "profile_key": key})
-            error = FormDrift if index is None or index in matches else ValueError
-            raise error(f"Saved step {number + 1} could not be matched to a field and profile key.")
+            raise FormDrift(f"Saved step {number + 1} could not be matched to a live field.")
 
         field = live[index]
-        if private_answer:
-            answer = None
-        elif source_keys:
-            try:
-                answer = draft_answer(field, source_keys, profile)
-            except ValueError:
+        answer = None
+        if not private_answer:
+            if source_keys:
+                try:
+                    answer = draft_answer(field, source_keys, profile)
+                except ValueError:
+                    pass
+            elif key in profile and allows_direct_answer(field, key):
+                answer = direct_answer(field, key, profile)
+            if answer is None:
                 logger.write(
-                    "step_unmatched",
-                    {
-                        "step": number,
-                        "draft_source_keys": source_keys,
-                    },
+                    "saved_profile_answer_missing", {"field_id": index, "profile_key": key}
                 )
-                raise ValueError(
-                    f"Saved draft for step {number + 1} needs profile facts."
-                ) from None
-        else:
-            if not allows_direct_answer(field, key):
-                logger.write("step_unmatched", {"step": number, "profile_key": key})
-                raise ValueError(
-                    f"Saved step {number + 1} needs an explicit matching profile answer."
-                )
-            answer = direct_answer(field, key, profile)
         control = field_locator(page, field)
         if not await is_identifiable(page, field):
             logger.write("step_unmatched", {"step": number, "profile_key": key})
@@ -374,7 +407,7 @@ async def _replay_page(
             )
             raise FormDrift(f"Options changed for saved step {number + 1}.")
 
-        if private_answer:
+        if answer is None or answer == "":
             field.options = options
             private_fields[index] = field
         matches[index] = (
@@ -394,18 +427,19 @@ async def _replay_page(
         logger.write("fields_unmatched", {"field_ids": missing})
         raise FormDrift("The live form has required fields absent from the saved workflow.")
 
-    generated = (
-        await resolve_generated_answers(
-            private_fields,
-            profile,
-            cache,
-            await job_context(page, url, supplied_context),
-            logger,
-            metrics,
+    generated = {}
+    if private_fields:
+        context = await job_context(page, url, supplied_context)
+        generated = await resolve_generated_answers(
+            private_fields, profile, cache, context, logger, metrics
         )
-        if private_fields
-        else {}
-    )
+        if answer_prompt is not None:
+            for index in sorted(private_fields.keys() - generated.keys()):
+                confirmed = await prompt_required_answer(
+                    index, private_fields[index], answer_prompt, cache, context, logger
+                )
+                if confirmed is not None:
+                    generated[index] = confirmed
     unresolved = private_fields.keys() - generated.keys()
     if unresolved:
         metrics["unanswered_fields"] = [
@@ -418,6 +452,12 @@ async def _replay_page(
         private_answer = generated.get(index)
         if private_answer is not None:
             answer = private_answer.value
+            mapping = FieldMapping(
+                field_id=index,
+                profile_key="resume_path" if live[index].input_type == "file" else None,
+                true_option=None,
+                false_option=None,
+            )
         metrics["actions"] += 1
         try:
             verified = await fill_and_verify(
