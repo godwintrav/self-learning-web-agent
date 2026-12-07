@@ -47,6 +47,25 @@ Use `--interactive` to answer unsupported required questions in the terminal.
 Confirmed answers are saved privately after browser verification and reused
 when applicable. You can also use this flag with `learn` or `replay`.
 
+### Reuse a browser sign-in
+
+```bash
+uv run nzwa login 'https://www.linkedin.com/login' --session linkedin
+HEADLESS=false uv run nzwa apply '<linkedin-job-url>' --profile avery --session linkedin --interactive
+```
+
+Sign in manually in the dedicated Chromium window. Keep the window open and
+confirm the save in the terminal after Chromium shows you are signed in.
+Repeat the login command when the session expires. For an employer portal,
+use its sign-in URL and a separate session name. On a LinkedIn job listing,
+the agent follows a single Apply link with a verifiable external destination.
+Use `--interactive` for the browser handoff if LinkedIn shows a sign-in screen,
+Easy Apply, or an Apply control without a verifiable destination.
+
+Session files in `data/browser-sessions/` contain credentials such as cookies
+and stay local and Git-ignored. Application runs load a copy of the saved sign-in
+into an isolated browser and keep the dry-run request guard in place.
+
 ## Learn an application
 
 ```bash

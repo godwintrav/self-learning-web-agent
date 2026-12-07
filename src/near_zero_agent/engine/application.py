@@ -5,9 +5,10 @@ import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from time import monotonic
 from typing import Literal
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 from playwright.async_api import Locator, Page, Request, Response, Route
 from playwright.async_api import TimeoutError as PlaywrightTimeout
@@ -55,7 +56,15 @@ async def _read_only(route: Route) -> None:
         await route.abort("blockedbyclient")
 
 
+def _blocked_by_browser(request: Request) -> bool:
+    return (request.failure or "").partition(".")[0] == "net::ERR_BLOCKED_BY_CLIENT"
+
+
 BrowserHandoff = Callable[[str], bool]
+
+
+def _linkedin_host(host: str | None) -> bool:
+    return bool(host and (host == "linkedin.com" or host.endswith(".linkedin.com")))
 
 
 async def _browser_gate(page: Page, response: Response | None = None) -> str | None:
@@ -67,8 +76,7 @@ async def _browser_gate(page: Page, response: Response | None = None) -> str | N
     )
     if await challenge.filter(visible=True).count():
         return "security_challenge"
-    hostname = urlsplit(page.url).hostname or ""
-    if hostname == "linkedin.com" or hostname.endswith(".linkedin.com"):
+    if _linkedin_host(urlsplit(page.url).hostname):
         return "linkedin_application"
     return None
 
@@ -122,14 +130,91 @@ async def _check_navigation(
     return False
 
 
+def _linkedin_destination(base: str, href: str) -> str | None:
+    destination = _public_destination(base, href)
+    if destination is None:
+        return None
+    parts = urlsplit(destination)
+    if _linkedin_host(parts.hostname):
+        if parts.path.rstrip("/") not in {"/redir/redirect", "/safety/go"}:
+            return None
+        targets = parse_qs(parts.query).get("url", [])
+        if len(targets) != 1:
+            return None
+        destination = _public_destination(base, targets[0])
+        if destination is None:
+            return None
+        parts = urlsplit(destination)
+    if parts.scheme != "https" or _linkedin_host(parts.hostname):
+        return None
+    return destination
+
+
+async def _follow_linkedin_apply(page: Page, logger: RunLogger) -> Page | None:
+    if not re.match(r"^/jobs/view/", urlsplit(page.url).path):
+        return None
+    links = page.get_by_role(
+        "link", name=re.compile(r"^apply(?: now| on company website)?$", re.IGNORECASE)
+    ).filter(visible=True)
+    try:
+        await links.first.wait_for(timeout=2500)
+    except PlaywrightTimeout:
+        return None
+    if await links.count() != 1:
+        return None
+    href = await links.get_attribute("href")
+    target = _linkedin_destination(page.url, href) if href else None
+    if target is None:
+        return None
+
+    expected = urlsplit(target)
+    existing_pages = set(page.context.pages)
+    try:
+        await links.click(timeout=3500)
+    except PlaywrightTimeout:
+        return None
+    deadline = monotonic() + 8
+    while monotonic() < deadline:
+        opened = [tab for tab in page.context.pages if tab not in existing_pages]
+        for tab in [page, *opened]:
+            if tab.is_closed():
+                continue
+            try:
+                location = urlsplit(tab.url)
+                if (location.scheme, location.netloc) != (expected.scheme, expected.netloc):
+                    continue
+                await tab.wait_for_load_state("domcontentloaded", timeout=3500)
+            except PlaywrightTimeout:
+                continue
+            location = urlsplit(tab.url)
+            if (location.scheme, location.netloc) == (expected.scheme, expected.netloc):
+                logger.write(
+                    "linkedin_external_apply_followed", {"application_host": location.hostname}
+                )
+                return tab
+        await asyncio.sleep(0.1)
+    logger.write("linkedin_external_apply_unverified", {"expected_host": expected.hostname})
+    return None
+
+
 @asynccontextmanager
 async def application_page(
-    url: str, logger: RunLogger, handoff: BrowserHandoff | None
+    url: str, logger: RunLogger, handoff: BrowserHandoff | None, storage_state: Path | None
 ) -> AsyncIterator[tuple[Page, bool]]:
-    async with open_page(headless=settings.headless) as page:
+    async with open_page(headless=settings.headless, storage_state=storage_state) as page:
         await page.context.route("**/*", _read_only)
         response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        resumed = await _check_navigation(page, response, logger, handoff)
+        if await _browser_gate(page, response) == "linkedin_application":
+            external_page = await _follow_linkedin_apply(page, logger)
+            if external_page is None:
+                await _manual_browser_handoff(page, "linkedin_application", logger, handoff)
+            else:
+                page = external_page
+                if await _browser_gate(page) == "security_challenge":
+                    await _manual_browser_handoff(page, "security_challenge", logger, handoff)
+            resumed = True
+        else:
+            resumed = await _check_navigation(page, response, logger, handoff)
         page.set_default_timeout(10000)
         yield page, resumed
 
@@ -324,8 +409,37 @@ async def _resume_workday_application(
             "Choose an application method in Workday. Run learn with HEADLESS=false "
             "and --interactive."
         )
-    await _manual_browser_handoff(page, "workday_application_method", logger, handoff)
-    await current_form_page(page, logger, handoff)
+    host = urlsplit(page.url).hostname
+    blocked_application_request = False
+
+    def observe(request: Request) -> None:
+        nonlocal blocked_application_request
+        destination = urlsplit(request.url)
+        if (
+            request.method == "POST"
+            and destination.hostname == host
+            and destination.path.rstrip("/").endswith("/jobapplications")
+            and _blocked_by_browser(request)
+        ):
+            blocked_application_request = True
+
+    page.on("requestfailed", observe)
+    try:
+        await _manual_browser_handoff(page, "workday_application_method", logger, handoff)
+        await current_form_page(page, logger, handoff)
+    except ValueError as exc:
+        if not blocked_application_request:
+            raise
+        logger.write(
+            "workday_form_blocked",
+            {"reason": "read_only_request_blocked", "method": "POST"},
+        )
+        raise ValueError(
+            "Workday tried to create an application record before opening the form. "
+            "The dry-run browser blocked that request."
+        ) from exc
+    finally:
+        page.remove_listener("requestfailed", observe)
 
 
 @asynccontextmanager
@@ -335,9 +449,10 @@ async def open_job_application(
     *,
     lookup_overview: bool = True,
     handoff: BrowserHandoff | None = None,
+    storage_state: Path | None = None,
 ) -> AsyncIterator[tuple[Page, str, dict[str, str]]]:
     """Resolve an employer posting or direct form to an application and public job context."""
-    async with application_page(url, logger, handoff) as (page, resumed):
+    async with application_page(url, logger, handoff, storage_state) as (page, resumed):
         form_actions = _visible_controls(page, _SUBMIT).or_(_visible_controls(page, _NEXT))
         apply = _visible_controls(page, _APPLY)
         try:
@@ -557,7 +672,7 @@ async def advance_form(
 
     def collect_blocked_request(request: Request) -> None:
         if (
-            (request.failure or "").partition(".")[0] == "net::ERR_BLOCKED_BY_CLIENT"
+            _blocked_by_browser(request)
             and urlsplit(request.url)[:2] == origin
             and request.method not in {"GET", "HEAD", "OPTIONS"}
         ):

@@ -103,6 +103,7 @@ async def replay(
     auto_learn: bool = False,
     answer_prompt: AnswerPrompt | None = None,
     browser_handoff: BrowserHandoff | None = None,
+    storage_state: Path | None = None,
 ) -> dict:
     try:
         return await _replay_saved(
@@ -114,6 +115,7 @@ async def replay(
             auto_learn=auto_learn,
             answer_prompt=answer_prompt,
             browser_handoff=browser_handoff,
+            storage_state=storage_state,
         )
     except FormDrift as exc:
         if not auto_repair or workflow_id is not None:
@@ -130,6 +132,7 @@ async def replay(
             replay_metrics=exc.metrics,
             answer_prompt=answer_prompt,
             browser_handoff=browser_handoff,
+            storage_state=storage_state,
         )
 
 
@@ -143,6 +146,7 @@ async def _replay_saved(
     auto_learn: bool,
     answer_prompt: AnswerPrompt | None,
     browser_handoff: BrowserHandoff | None,
+    storage_state: Path | None,
 ) -> dict:
     """Reuse a workflow and resolve any private answers missing from this profile cache."""
     started = monotonic()
@@ -172,7 +176,11 @@ async def _replay_saved(
         await store.initialize()
         cache = PrivateAnswerCache(settings.database_path, profile_id, profile)
         async with open_job_application(
-            url, logger, lookup_overview=not supplied_context, handoff=browser_handoff
+            url,
+            logger,
+            lookup_overview=not supplied_context,
+            handoff=browser_handoff,
+            storage_state=storage_state,
         ) as (
             page,
             application_url,

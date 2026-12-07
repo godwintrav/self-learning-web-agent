@@ -79,6 +79,7 @@ async def learn(
     job_context_path: Path | None = None,
     answer_prompt: AnswerPrompt | None = None,
     browser_handoff: BrowserHandoff | None = None,
+    storage_state: Path | None = None,
 ) -> dict:
     """Learn and store a verified application flow up to its final control."""
     started = monotonic()
@@ -128,7 +129,11 @@ async def learn(
             nullcontext(opened_application)
             if opened_application is not None
             else open_job_application(
-                url, logger, lookup_overview=not supplied_context, handoff=browser_handoff
+                url,
+                logger,
+                lookup_overview=not supplied_context,
+                handoff=browser_handoff,
+                storage_state=storage_state,
             )
         )
         async with (

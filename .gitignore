@@ -16,3 +16,6 @@ playwright-report/
 
 # Private per-profile generated answers
 *.answers.sqlite3*
+
+# Local Chromium sign-ins and cookies
+/data/browser-sessions/
