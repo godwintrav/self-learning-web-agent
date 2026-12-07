@@ -21,7 +21,6 @@ from near_zero_agent.engine.application import (
     application_fields,
     current_form_page,
     field_identity,
-    load_profile,
     open_job_application,
     verify_pre_submit,
 )
@@ -38,6 +37,7 @@ from near_zero_agent.engine.profile_answers import (
     draft_answer,
 )
 from near_zero_agent.memory.private_answers import PrivateAnswerCache
+from near_zero_agent.memory.profiles import ProfileStore
 from near_zero_agent.memory.store import WorkflowStore
 from near_zero_agent.models.page import FormField, LocatorCandidate
 from near_zero_agent.models.workflow import FieldMapping, WorkflowStep
@@ -73,7 +73,7 @@ def match_field(saved: FormField, live: dict[int, FormField]) -> int | None:
 
 async def replay(
     url: str,
-    profile_path: Path,
+    profile_path: str | Path,
     workflow_id: str | None,
     logger: RunLogger,
     *,
@@ -97,11 +97,13 @@ async def replay(
     }
     outcome = "paused"
     try:
-        profile = load_profile(profile_path)
+        profiles = ProfileStore(settings.database_path)
+        await profiles.initialize()
+        profile_id, profile_path, profile = await profiles.resolve(profile_path)
         supplied_context = load_job_context(job_context_path)
         store = WorkflowStore(settings.database_path)
         await store.initialize()
-        cache = PrivateAnswerCache(profile_path, profile)
+        cache = PrivateAnswerCache(settings.database_path, profile_id, profile)
         async with open_job_application(url, logger, lookup_overview=not supplied_context) as (
             page,
             application_url,

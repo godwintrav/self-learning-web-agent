@@ -17,12 +17,12 @@ from near_zero_agent.browser.form import (
 )
 from near_zero_agent.config.settings import settings
 from near_zero_agent.engine.application import (
+    BrowserHandoff,
     FormPage,
     advance_form,
     application_fields,
     current_form_page,
     field_identity,
-    load_profile,
     open_job_application,
     verify_pre_submit,
 )
@@ -47,6 +47,7 @@ from near_zero_agent.engine.profile_answers import (
 )
 from near_zero_agent.llm.learning import plan_fields
 from near_zero_agent.memory.private_answers import PrivateAnswerCache
+from near_zero_agent.memory.profiles import ProfileStore
 from near_zero_agent.memory.store import WorkflowStore
 from near_zero_agent.models.page import FormField
 from near_zero_agent.models.workflow import (
@@ -61,12 +62,13 @@ from near_zero_agent.observability.run_logger import RunLogger
 
 async def learn(
     url: str,
-    profile_path: Path,
+    profile_path: str | Path,
     logger: RunLogger,
     *,
     baseline: bool = False,
     job_context_path: Path | None = None,
     answer_prompt: Callable[[FormField], str | bool | None] | None = None,
+    browser_handoff: BrowserHandoff | None = None,
 ) -> dict:
     """Learn and store a verified application flow up to its final control."""
     started = monotonic()
@@ -91,10 +93,16 @@ async def learn(
     if store is not None:
         await store.initialize()
     try:
-        profile = load_profile(profile_path)
+        profiles = ProfileStore(settings.database_path)
+        await profiles.initialize()
+        profile_id, profile_path, profile = await profiles.resolve(profile_path)
         supplied_context = load_job_context(job_context_path)
-        cache = None if baseline else PrivateAnswerCache(profile_path, profile)
-        async with open_job_application(url, logger, lookup_overview=not supplied_context) as (
+        cache = (
+            None if baseline else PrivateAnswerCache(settings.database_path, profile_id, profile)
+        )
+        async with open_job_application(
+            url, logger, lookup_overview=not supplied_context, handoff=browser_handoff
+        ) as (
             page,
             application_url,
             posting_context,

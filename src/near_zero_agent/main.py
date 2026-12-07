@@ -14,6 +14,7 @@ from near_zero_agent.config.settings import settings
 from near_zero_agent.engine.learn import learn
 from near_zero_agent.engine.manual_answers import CHOICES, parse_manual_answer
 from near_zero_agent.engine.replay import replay
+from near_zero_agent.memory.profiles import ProfileStore
 from near_zero_agent.memory.store import WorkflowStore
 from near_zero_agent.models.page import FormField
 from near_zero_agent.observability.run_logger import RunLogger
@@ -28,14 +29,33 @@ def inspect(url: str) -> None:
     asyncio.run(_inspect(url))
 
 
+@app.command("import-profile")
+def import_profile(
+    path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    profile_id: Annotated[str, typer.Option(help="ID to use with --profile.")],
+) -> None:
+    """Import a profile and its legacy answer cache into SQLite."""
+
+    async def import_file() -> None:
+        store = ProfileStore(settings.database_path)
+        await store.initialize()
+        await store.import_file(path, profile_id)
+
+    try:
+        asyncio.run(import_file())
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(f"Imported profile {profile_id}.")
+
+
 @app.command("learn")
 def learn_application(
     url: str,
-    profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    profile: Annotated[str, typer.Option(help="Profile ID or path to a JSON profile.")],
     job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
     interactive: Annotated[
         bool,
-        typer.Option(help="Ask for unanswered required fields in the terminal."),
+        typer.Option(help="Ask for missing answers and enable visible browser handoffs."),
     ] = False,
 ) -> None:
     """Learn an application using a local test profile."""
@@ -49,10 +69,26 @@ def learn_application(
             logger,
             job_context_path=job_context,
             answer_prompt=_prompt_for_answer if interactive else None,
+            browser_handoff=_prompt_for_browser_handoff if interactive else None,
         ),
         logger,
         "Learning",
     )
+
+
+def _prompt_for_browser_handoff(reason: str) -> bool:
+    if reason == "linkedin_application":
+        typer.echo("In Chromium, open the application form and leave it visible.")
+    elif reason == "workday_application_method":
+        typer.echo("In Chromium, choose a Workday application method, such as Apply Manually.")
+        typer.echo("Return here once the application form or an account screen is visible.")
+    else:
+        typer.echo("In Chromium, complete the site's security check if available.")
+    typer.echo("Keep working in the same tab and leave final Submit untouched.")
+    try:
+        return typer.confirm("Continue from the current page", default=False)
+    except (EOFError, typer.Abort):
+        return False
 
 
 def _prompt_for_answer(field: FormField) -> str | bool | None:
@@ -90,7 +126,7 @@ def _prompt_for_answer(field: FormField) -> str | bool | None:
 @app.command("baseline")
 def baseline_application(
     url: str,
-    profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    profile: Annotated[str, typer.Option(help="Profile ID or path to a JSON profile.")],
     job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
 ) -> None:
     """Ask the model for each field decision without workflow or answer reuse."""
@@ -103,7 +139,7 @@ def baseline_application(
 @app.command("replay")
 def replay_application(
     url: str,
-    profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    profile: Annotated[str, typer.Option(help="Profile ID or path to a JSON profile.")],
     workflow_id: Annotated[str | None, typer.Option()] = None,
     job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
 ) -> None:

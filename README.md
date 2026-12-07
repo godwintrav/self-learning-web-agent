@@ -47,6 +47,22 @@ requests are blocked during this dry run. A résumé check confirms selection
 in the browser. The run summary and JSONL log report field checks and model
 usage.
 
+### Local test data
+
+- Use `--profile avery` or `--profile jordan` for manual testing after importing the rich profiles.
+- Use `data/profiles/avery.json` and `data/profiles/jordan.json` to reproduce the scored experiments.
+- Find one-off profile JSON files in `data/profiles/experiments/` and job-description overrides in `data/job-contexts/`.
+
+Profiles, private answers, and workflows share the local `data/database/agent.db` database.
+To register a profile ID or refresh an imported profile after editing its JSON, run:
+
+```bash
+uv run nzwa import-profile data/profiles/avery-rich.json --profile-id avery
+```
+
+Existing `--profile path/to/profile.json` commands still work and refresh that profile in
+SQLite. Import copies any older answer cache alongside the JSON. Résumés stay on disk.
+
 ### Profile facts and draft answers
 
 Use the local synthetic profiles `data/profiles/avery-rich.json` and
@@ -77,8 +93,8 @@ source keys. A second model call reviews supported proposals, and Chromium
 checks the accepted value after filling. Unsupported questions appear in the
 incomplete-run summary.
 
-Verified generated answers are stored beside the profile in an ignored
-`*.answers.sqlite3` cache. The shared workflow records which field uses the cache.
+Verified generated answers and confirmed terminal answers are stored in the
+`private_answers` table, keyed by profile ID. The shared workflow records which field uses the cache.
 Reuse is scoped to the profile contents, job, question, control type, and options.
 A replay with a valid cache entry uses it directly. If a different profile has
 no cached answer for a saved generated step, replay batches generation and
@@ -102,7 +118,7 @@ HEADLESS=false uv run nzwa learn 'https://apply.workable.com/fable-1/j/2535E7A85
   --profile data/profiles/avery-rich.json
 ```
 
-Job pages that omit details can use `--job-context path/to/job.json` as an
+Job pages that omit details can use `--job-context data/job-contexts/fable-job-context.json` as an
 override. The JSON can supply `company`, `role`, `country`, and `description`
 from the original posting. Use the same override when replaying.
 
