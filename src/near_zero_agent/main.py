@@ -12,8 +12,10 @@ from near_zero_agent.browser.controller import open_page
 from near_zero_agent.browser.inspector import inspect_page
 from near_zero_agent.config.settings import settings
 from near_zero_agent.engine.learn import learn
+from near_zero_agent.engine.manual_answers import CHOICES, parse_manual_answer
 from near_zero_agent.engine.replay import replay
 from near_zero_agent.memory.store import WorkflowStore
+from near_zero_agent.models.page import FormField
 from near_zero_agent.observability.run_logger import RunLogger
 
 app = typer.Typer(help="Near-Zero Web Agent")
@@ -31,10 +33,58 @@ def learn_application(
     url: str,
     profile: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
     job_context: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
+    interactive: Annotated[
+        bool,
+        typer.Option(help="Ask for unanswered required fields in the terminal."),
+    ] = False,
 ) -> None:
     """Learn an application using a local test profile."""
     logger = RunLogger(settings.log_directory, mode="learn")
-    _run(learn(url, profile, logger, job_context_path=job_context), logger, "Learning")
+    if interactive and not sys.stdin.isatty():
+        raise typer.BadParameter("--interactive requires a terminal.")
+    _run(
+        learn(
+            url,
+            profile,
+            logger,
+            job_context_path=job_context,
+            answer_prompt=_prompt_for_answer if interactive else None,
+        ),
+        logger,
+        "Learning",
+    )
+
+
+def _prompt_for_answer(field: FormField) -> str | bool | None:
+    try:
+        typer.echo(f"\nRequired answer needed\n{field.label or field.name or 'Unnamed control'}")
+        kind = field.input_type
+        instruction = {
+            "checkbox": "Enter yes or no",
+            "file": "Enter the local file path",
+            "number": "Enter a number in the unit shown above",
+        }.get(kind, "Enter your answer")
+        if kind in CHOICES or kind == "checkbox_group":
+            instruction = (
+                "Enter option numbers separated by commas"
+                if kind == "checkbox_group"
+                else "Enter the option number or its exact text"
+            )
+            for number, choice in enumerate(field.options, 1):
+                typer.echo(f"  {number}. {choice}")
+        while True:
+            raw = typer.prompt(f"{instruction} (Enter to skip)", default="", show_default=False)
+            if not raw.strip():
+                return None
+            answer = parse_manual_answer(field, raw)
+            if answer is not None:
+                break
+            typer.echo("That answer does not match the field. Try again or press Enter to skip.")
+        display = ("Yes" if answer else "No") if isinstance(answer, bool) else answer
+        typer.echo(f"\nAnswer to fill and save privately\n{display}\n")
+        return answer if typer.confirm("Use this answer", default=False) else None
+    except (EOFError, typer.Abort):
+        return None
 
 
 @app.command("baseline")

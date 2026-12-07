@@ -106,6 +106,24 @@ Job pages that omit details can use `--job-context path/to/job.json` as an
 override. The JSON can supply `company`, `role`, `country`, and `description`
 from the original posting. Use the same override when replaying.
 
+### Answer missing required fields interactively
+
+```bash
+HEADLESS=false uv run nzwa learn 'https://apply.workable.com/fable-1/j/2535E7A852/' \
+  --profile data/profiles/avery-rich.json --interactive
+```
+
+With `learn --interactive`, Chromium stays open while the CLI asks for
+unanswered required fields that it can identify. Choose an option by number,
+enter yes or no for a checkbox, or supply text, a number, or a local file
+path. Enter skips a question. The CLI previews each answer before filling it.
+
+After browser verification, confirmed answers are stored in the private
+profile cache for the matching job and field. A confirmed behavioral story
+can also reuse its existing story intent across equivalent questions.
+Unattended runs report missing fields and finish as incomplete. Final Submit
+stays untouched.
+
 ## Replay a saved workflow
 
 Replay uses the active winner for the application URL. Pass `--workflow-id`

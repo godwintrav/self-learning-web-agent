@@ -10,9 +10,27 @@ from near_zero_agent.models.field_semantics import (
 from near_zero_agent.models.page import FormField
 from near_zero_agent.models.workflow import FieldMapping
 
+FUTURE_RETENTION_KEY = "future_opportunities_retention_max_years"
 ROUTINE_PRIVACY_APPROVAL_KEY = "approve_routine_applicant_privacy_notices"
 PRIVACY_CERTIFICATION_KEY = "certify_applicant_privacy_notice_sha256"
 DEMOGRAPHIC_CONSENT_KEY = "consent_to_candidate_demographic_data_processing"
+
+
+def is_future_opportunities_retention(field: FormField) -> bool:
+    label = (field.label or "").casefold()
+    return bool(
+        field.input_type in {"radio_group", "select", "combobox"}
+        and re.search(r"\b(?:retain|keep|store)\w*\b", label)
+        and re.search(r"\b(?:future opportunities|future roles|other roles|talent pool)\b", label)
+    )
+
+
+def _retention_months(text: str) -> int | None:
+    durations = re.findall(r"\b(\d{1,3})[- ]+(years?|months?)\b", text.casefold())
+    return max(
+        (int(amount) * (12 if unit.startswith("year") else 1) for amount, unit in durations),
+        default=None,
+    )
 
 
 def _routine_privacy_approval(field: FormField) -> bool:
@@ -70,6 +88,32 @@ _EXPLICIT = re.compile(
 )
 
 
+def story_intent(field: FormField) -> str | None:
+    if field.input_type not in {"textarea", "text"}:
+        return None
+    words = " ".join(re.findall(r"[a-z0-9]+", (field.label or "").casefold()))
+    if required_answer_scope(field) == "ai_workflow":
+        return "exact:" + words
+    if not re.match(
+        r"^(?:please )?(?:(?:tell us|describe|explain) about (?:a time|an example)|"
+        r"(?:describe|share) (?:a time|an example)|give (?:us )?an example)",
+        words,
+    ):
+        return None
+    # Reuse this intent across equivalent wording only when the requested parts agree.
+    if (
+        "tool" in words
+        and re.search(r"\b(?:misused|ignored|misuse|failed to use)\b", words)
+        and re.search(r"\b(?:find|found|detect|detected|diagnose|diagnosed|identify)\b", words)
+        and re.search(r"\b(?:change|changed|fix|fixed|address|addressed)\b", words)
+        and not re.search(
+            r"\b(?:metrics?|measur\w*|result|outcome|lessons?|which model|sdks?)\b", words
+        )
+    ):
+        return "ai_tool_misuse_diagnosis_fix"
+    return "exact:" + words
+
+
 def can_draft(field: FormField) -> bool:
     label = field.label or ""
     return bool(
@@ -120,6 +164,10 @@ def add_rate_equivalents(profile: dict[str, str | bool]) -> None:
 
 def required_answer_scope(field: FormField) -> str | None:
     label = (field.label or "").casefold()
+    if re.search(r"\bpronouns?\b", label):
+        return "pronouns"
+    if re.search(r"\b(?:years?|months?)\b", label) and re.search(r"\bexperience\b", label):
+        return "experience_duration"
     if re.search(r"\b(?:hourly (?:rate|pay|wage|salary|compensation)|per hour)\b", label):
         return "hourly"
     if re.search(r"\b(?:monthly (?:rate|pay|salary|compensation)|per month)\b", label):
@@ -130,12 +178,17 @@ def required_answer_scope(field: FormField) -> str | None:
         return "contract"
     if "tool" in label and re.search(r"\b(?:misused|ignored|misuse)\b", label):
         return "incident"
-    if "ai-assisted development" in label and "day to day" in label:
+    if re.search(r"\bai[- ]assisted development\b", label) and re.search(
+        r"\bday[- ]to[- ]day\b", label
+    ):
         return "ai_workflow"
     return None
 
 
 def supports_answer_scope(scope: str | None, key: str) -> bool:
+    if scope == "experience_duration":
+        parts = set(key.split("_"))
+        return "experience" in parts and bool({"years", "months"} & parts)
     if scope == "contract":
         return bool({"contract", "contracts"} & set(key.split("_")))
     if scope == "ai_workflow":
@@ -150,6 +203,8 @@ def allows_direct_answer(field: FormField, key: str) -> bool:
     scope = required_answer_scope(field)
     if not supports_answer_scope(scope, key):
         return False
+    if key == FUTURE_RETENTION_KEY or is_future_opportunities_retention(field):
+        return key == FUTURE_RETENTION_KEY and is_future_opportunities_retention(field)
     if key == ROUTINE_PRIVACY_APPROVAL_KEY:
         return _routine_privacy_approval(field)
     if key == PRIVACY_CERTIFICATION_KEY or privacy_notice_fingerprint(field) is not None:
@@ -215,6 +270,37 @@ def profile_mapping(
     words = set(re.findall(r"[a-z]+", label.casefold()))
     fingerprint = privacy_notice_fingerprint(field)
     scope = required_answer_scope(field)
+    if is_future_opportunities_retention(field):
+        preference = profile.get(FUTURE_RETENTION_KEY)
+        yes = [option for option in field.options if re.match(r"^yes\b", option, re.IGNORECASE)]
+        no = [
+            option
+            for option in field.options
+            if re.match(r"^no\b", option, re.IGNORECASE)
+            and (
+                option.casefold().strip(" .!?") in {"no", "no thanks", "no, thanks"}
+                or re.search(r"\b(?:delete|do not retain|do not keep)\b", option, re.IGNORECASE)
+            )
+        ]
+        if (
+            not isinstance(preference, str)
+            or not preference.isdigit()
+            or len(yes) != 1
+            or len(no) != 1
+        ):
+            return None
+        offered = _retention_months(label)
+        affirmative = _retention_months(yes[0])
+        if int(preference) and (
+            offered is None or (affirmative is not None and affirmative > offered)
+        ):
+            return None
+        return FieldMapping(
+            field_id=index,
+            profile_key=FUTURE_RETENTION_KEY,
+            true_option=yes[0],
+            false_option=no[0],
+        )
     if scope in {"hourly", "monthly"}:
         rates = [
             key
@@ -308,6 +394,11 @@ def profile_mapping(
 
 def direct_answer(field: FormField, key: str, profile: dict[str, str | bool]) -> str | bool:
     value = profile[key]
+    if key == FUTURE_RETENTION_KEY:
+        if not isinstance(value, str) or not value.isdigit():
+            return ""
+        duration = _retention_months(field.label or "")
+        return bool(int(value) and duration is not None and duration <= int(value) * 12)
     if key == PRIVACY_CERTIFICATION_KEY:
         fingerprint = privacy_notice_fingerprint(field)
         return True if fingerprint is not None and fingerprint == value else ""

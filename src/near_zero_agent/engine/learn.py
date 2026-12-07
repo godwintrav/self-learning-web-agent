@@ -1,4 +1,6 @@
+import asyncio
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -25,11 +27,13 @@ from near_zero_agent.engine.application import (
     verify_pre_submit,
 )
 from near_zero_agent.engine.generated_answers import (
+    ResolvedAnswer,
     open_question_topic,
     remember_verified,
     resolve_generated_answers,
 )
 from near_zero_agent.engine.job_context import job_context, load_job_context
+from near_zero_agent.engine.manual_answers import CHOICES, SUPPORTED, valid_manual_answer
 from near_zero_agent.engine.profile_answers import (
     DEMOGRAPHIC_CONSENT_KEY,
     ROUTINE_PRIVACY_APPROVAL_KEY,
@@ -37,11 +41,14 @@ from near_zero_agent.engine.profile_answers import (
     can_draft,
     direct_answer,
     draft_answer,
+    is_future_opportunities_retention,
     profile_mapping,
+    story_intent,
 )
 from near_zero_agent.llm.learning import plan_fields
 from near_zero_agent.memory.private_answers import PrivateAnswerCache
 from near_zero_agent.memory.store import WorkflowStore
+from near_zero_agent.models.page import FormField
 from near_zero_agent.models.workflow import (
     FieldMapping,
     LearningPlan,
@@ -59,6 +66,7 @@ async def learn(
     *,
     baseline: bool = False,
     job_context_path: Path | None = None,
+    answer_prompt: Callable[[FormField], str | bool | None] | None = None,
 ) -> dict:
     """Learn and store a verified application flow up to its final control."""
     started = monotonic()
@@ -111,6 +119,7 @@ async def learn(
                     metrics,
                     baseline=baseline,
                     supplied_context=supplied_context,
+                    answer_prompt=answer_prompt,
                 )
                 steps.extend(page_steps)
                 observed = {field_identity(field) for field in current.fields.values()}
@@ -134,6 +143,7 @@ async def learn(
                         metrics,
                         baseline=baseline,
                         supplied_context=supplied_context,
+                        answer_prompt=answer_prompt,
                     )
                     for step in late_steps:
                         step.metadata["revealed_after_fill"] = True
@@ -236,6 +246,7 @@ async def _learn_page(
     *,
     baseline: bool,
     supplied_context: dict[str, str],
+    answer_prompt: Callable[[FormField], str | bool | None] | None,
 ) -> tuple[list[WorkflowStep], list[str]]:
     fields = current.fields
     required = {index for index, field in fields.items() if field.required}
@@ -257,6 +268,8 @@ async def _learn_page(
             continue
         field.options = await read_options(page, field, control)
         explicit = profile_mapping(index, field, profile)
+        if not baseline and is_future_opportunities_retention(field):
+            continue
         if (
             not baseline
             and explicit is not None
@@ -278,7 +291,13 @@ async def _learn_page(
     portable = {
         index: field
         for index, field in fields.items()
-        if index in required and index not in ambiguous and open_question_topic(field)
+        if index in required
+        and index not in ambiguous
+        and (
+            open_question_topic(field)
+            or story_intent(field)
+            or (cache is not None and cache.path.is_file())
+        )
     }
     generated = {}
     if cache is not None and portable:
@@ -288,6 +307,10 @@ async def _learn_page(
         )
         observations = [item for item in observations if item["field_id"] not in generated]
 
+    if not baseline:
+        observations = [
+            item for item in observations if story_intent(fields[item["field_id"]]) is None
+        ]
     schema = {key: type(value).__name__ for key, value in profile.items()}
     if baseline:
         plan = LearningPlan(mappings=[])
@@ -329,11 +352,13 @@ async def _learn_page(
         mapping = profile_mapping(index, field, profile)
         if mapping is not None:
             mappings[index] = mapping
+        elif is_future_opportunities_retention(field):
+            mappings.pop(index, None)
     answers = {}
     rejected = []
     for index, mapping in mappings.items():
         key = mapping.profile_key
-        if index in ambiguous:
+        if index in ambiguous or story_intent(fields[index]) is not None:
             rejected.append(index)
         elif key is None and mapping.draft_source_keys:
             if open_question_topic(fields[index]) is not None:
@@ -373,11 +398,27 @@ async def _learn_page(
     for index, answer in generated.items():
         answers[index] = answer.value
         mappings[index] = FieldMapping(
-            field_id=index, profile_key=None, true_option=None, false_option=None
+            field_id=index,
+            profile_key="resume_path" if fields[index].input_type == "file" else None,
+            true_option=None,
+            false_option=None,
         )
     metrics["expected_fields"] += len(required | mappings.keys())
     missing = required - mappings.keys()
-    unanswered = [fields[index].label or str(index) for index in sorted(missing)]
+    pending_stories = {
+        index for index in missing - ambiguous if story_intent(fields[index]) is not None
+    }
+    if pending_stories:
+        logger.write("story_input_needed", {"field_ids": sorted(pending_stories)})
+    can_prompt = (
+        {index for index in required - ambiguous if fields[index].input_type in SUPPORTED}
+        if answer_prompt is not None and cache is not None
+        else set()
+    )
+    prompted = missing & can_prompt
+    if can_prompt and context is None:
+        context = await job_context(page, url, supplied_context)
+    unanswered = [fields[index].label or str(index) for index in sorted(missing - prompted)]
     file_fields = {index for index, field in fields.items() if field.input_type == "file"}
     if (
         file_fields
@@ -393,13 +434,49 @@ async def _learn_page(
         logger.write("fields_unanswered", {"fields": unanswered})
 
     steps = []
-    for index in sorted(fields, key=lambda index: fields[index].input_type == "file"):
+    ordered_fields = sorted(mappings, key=lambda index: (fields[index].input_type == "file", index))
+    queue = [*ordered_fields, *sorted(prompted)]
+    prompted_once = set()
+    for index in queue:
         field = fields[index]
-        if index not in mappings:
-            continue
+        label = field.label or field.name or str(index)
+        if index in prompted:
+            prompted_once.add(index)
+            if field.input_type in CHOICES and not field.options:
+                field.options = await read_options(page, field, field_locator(page, field))
+                if not field.options:
+                    unanswered.append(label)
+                    continue
+            intent = story_intent(field)
+            logger.write("required_answer_prompted", {"field_id": index, "type": field.input_type})
+            response = await asyncio.to_thread(answer_prompt, field)
+            if not valid_manual_answer(field, response):
+                unanswered.append(label)
+                continue
+            key = (
+                cache.story_key(intent, user_supplied=True)
+                if intent
+                else cache.manual_key(context, field)
+            )
+            generated[index] = ResolvedAnswer(
+                response,
+                key,
+                [],
+                story_intent=intent,
+                user_supplied=True,
+            )
+            answers[index] = response
+            mappings[index] = FieldMapping(
+                field_id=index,
+                profile_key="resume_path" if field.input_type == "file" else None,
+                true_option=None,
+                false_option=None,
+            )
+            logger.write("required_answer_confirmed", {"field_id": index})
         mapping = mappings[index]
         actions = {
             "checkbox": "check",
+            "checkbox_group": "check",
             "file": "upload",
             "combobox": "select",
             "select": "select",
@@ -416,7 +493,19 @@ async def _learn_page(
                 "draft_source_keys": mapping.draft_source_keys,
             },
         )
-        verified = await fill_and_verify(page, field, mapping, answers[index], profile_path.parent)
+        try:
+            verified = await fill_and_verify(
+                page, field, mapping, answers[index], profile_path.parent
+            )
+        except (PlaywrightError, ValueError) as exc:
+            logger.write(
+                "field_action_failed",
+                {
+                    "field_id": index,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            verified = False
         logger.write(
             "field_verified",
             {
@@ -429,7 +518,11 @@ async def _learn_page(
             },
         )
         if not verified:
-            unanswered.append(field.label or field.name or str(index))
+            if index in can_prompt and index not in prompted_once:
+                prompted.add(index)
+                queue.append(index)
+            else:
+                unanswered.append(label)
             continue
         metrics["correct_fields"] += 1
         private_answer = generated.get(index)

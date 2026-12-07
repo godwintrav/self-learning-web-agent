@@ -29,8 +29,15 @@ class PrivateAnswerCache:
             }
         )
 
+    def manual_key(self, context: dict[str, str], field: FormField) -> str:
+        return _fingerprint({"confirmed": self.key(context, field)})
+
     def portable_key(self, topic: str) -> str:
         return _fingerprint({"policy": 2, "profile": self.profile_digest, "topic": topic})
+
+    def story_key(self, intent: str, *, user_supplied: bool = False) -> str:
+        subject = None if user_supplied else self.profile_digest
+        return _fingerprint({"story_intent": intent, "source_profile_version": subject})
 
     async def load(self, key: str) -> str | bool | None:
         if not self.path.is_file():
@@ -46,7 +53,14 @@ class PrivateAnswerCache:
         return json.loads(row[0])["answer"] if row else None
 
     async def save(
-        self, key: str, question: str, answer: str | bool, source_keys: list[str]
+        self,
+        key: str,
+        question: str,
+        answer: str | bool,
+        source_keys: list[str],
+        *,
+        story_intent: str | None = None,
+        user_supplied: bool = False,
     ) -> None:
         self.path.touch(mode=0o600, exist_ok=True)
         async with aiosqlite.connect(self.path) as db:
@@ -61,7 +75,21 @@ class PrivateAnswerCache:
                 (
                     key,
                     json.dumps(
-                        {"question": question, "answer": answer, "source_keys": source_keys}
+                        {
+                            "question": question,
+                            "answer": answer,
+                            "source_keys": source_keys,
+                            **(
+                                {
+                                    "story_intent": story_intent,
+                                    "story_id": _fingerprint(story_intent),
+                                    "story_version": _fingerprint((question, answer, source_keys)),
+                                    "user_supplied": user_supplied,
+                                }
+                                if story_intent
+                                else {}
+                            ),
+                        }
                     ),
                 ),
             )

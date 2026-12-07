@@ -1,3 +1,4 @@
+import json
 import re
 from pathlib import Path
 
@@ -22,19 +23,28 @@ def field_locator(page: Page, field: FormField) -> Locator:
 
 async def is_identifiable(page: Page, field: FormField) -> bool:
     count = await field_locator(page, field).count()
-    return count == (len(field.options) if field.input_type == "radio_group" else 1)
+    return count == (
+        len(field.options) if field.input_type in {"radio_group", "checkbox_group"} else 1
+    )
 
 
 async def read_options(page: Page, field: FormField, control: Locator) -> list[str]:
     if field.input_type != "combobox":
         return field.options
     await control.click()
+    if await control.get_attribute("aria-expanded") == "false":
+        await control.press("ArrowDown")
     menu = page.get_by_role("option")
     try:
         await menu.first.wait_for(timeout=1200)
     except PlaywrightTimeout:
-        await control.press("Escape")
-        return []
+        if await control.get_attribute("aria-expanded") != "true":
+            await control.press("ArrowDown")
+            try:
+                await menu.first.wait_for(timeout=1200)
+            except PlaywrightTimeout:
+                await control.press("Escape")
+                return []
     options = await menu.all_text_contents()
     await control.press("Escape")
     return [option.strip() for option in options]
@@ -49,6 +59,31 @@ async def fill_and_verify(
 ) -> bool:
     control = field_locator(page, field)
     kind = field.input_type
+    if kind == "checkbox_group":
+        selected = json.loads(value) if isinstance(value, str) else None
+        options = await control.evaluate_all(
+            "(nodes) => nodes.map(el => el.labels?.[0]?.innerText.trim() || el.value)"
+        )
+        if (
+            not isinstance(selected, list)
+            or not selected
+            or any(options.count(option) != 1 for option in selected)
+        ):
+            return False
+        for index, option in enumerate(options):
+            box = control.nth(index)
+            desired = option in selected
+            if await box.is_checked() == desired:
+                continue
+            if await box.get_attribute("aria-hidden") == "true":
+                wrapper = box.locator('xpath=ancestor::*[@role="checkbox"][1]')
+                if await wrapper.count() != 1:
+                    return False
+                await wrapper.click()
+            else:
+                await box.set_checked(desired)
+        checked = await control.evaluate_all("(nodes) => nodes.map(el => el.checked)")
+        return checked == [option in selected for option in options]
     if kind == "checkbox":
         if not isinstance(value, bool):
             return False
@@ -140,7 +175,7 @@ async def fill_and_verify(
     if kind == "combobox":
         await control.click()
         options = page.get_by_role("option")
-        if location and await control.get_attribute("aria-expanded") == "false":
+        if await control.get_attribute("aria-expanded") == "false":
             await control.press("ArrowDown")
         if not await page.get_by_role("option", name=answer, exact=True).count() and isinstance(
             value, str

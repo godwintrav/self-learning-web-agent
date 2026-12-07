@@ -13,6 +13,23 @@ async def inspect_page(page: Page) -> PageSnapshot:
           const rect = el.getBoundingClientRect();
           return (el.type === 'file' && !el.disabled && el.parentElement?.checkVisibility()) || (style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0);
         }).flatMap((el, _, visible) => {
+          const checkboxGroup = el.type === 'checkbox'
+            ? el.closest('[role="group"][aria-labelledby]') : null;
+          const groupUi = checkboxGroup?.getAttribute('data-ui');
+          const checkboxes = groupUi && !checkboxGroup.querySelector('[role="group"]')
+            ? [...checkboxGroup.querySelectorAll('input[type=checkbox]')] : [];
+          const groupLabel = document.getElementById(checkboxGroup?.getAttribute('aria-labelledby'))
+            ?.innerText.trim();
+          if (groupLabel && checkboxes.length > 1 && checkboxes.every(box => visible.includes(box))) {
+            if (checkboxes[0] !== el) return [];
+            return {
+              role: 'checkbox_group', name: groupUi, label: groupLabel,
+              nameSelector: '[role="group"][data-ui="' + CSS.escape(groupUi) + '"] input[type=checkbox]',
+              required: checkboxGroup.getAttribute('aria-required') === 'true'
+                || checkboxes.some(box => box.required),
+              options: checkboxes.map(box => box.labels?.[0]?.innerText.trim() || box.value)
+            };
+          }
           const radios = el.type === 'radio' && el.name
             ? visible.filter(r => r.type === 'radio' && r.name === el.name && r.form === el.form)
             : [];
@@ -67,7 +84,7 @@ async def inspect_page(page: Page) -> PageSnapshot:
             locators.append(LocatorCandidate(strategy="css", value=item["id"]))
         if item.get("nameSelector"):
             locators.append(LocatorCandidate(strategy="css", value=item["nameSelector"]))
-        if item.get("label") and item["role"] != "radio_group":
+        if item.get("label") and item["role"] not in {"radio_group", "checkbox_group"}:
             locators.append(LocatorCandidate(strategy="label", value=item["label"]))
         if item.get("testId"):
             locators.append(LocatorCandidate(strategy="test_id", value=item["testId"]))
