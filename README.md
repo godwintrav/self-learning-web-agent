@@ -63,6 +63,24 @@ HEADLESS=false uv run nzwa apply \
 
 Use `uv sync --extra dev` to install development tools.
 
+## Testing
+
+From the repository root, install the test dependencies and run the unit suite:
+
+```bash
+uv sync --extra dev
+uv run pytest -q
+```
+
+To run just the workflow store tests:
+
+```bash
+uv run pytest -q tests/unit/test_workflow_store.py
+```
+
+The unit tests use temporary SQLite databases and mocks. They run without
+Chromium, live job sites, or an API key.
+
 ## Architecture
 
 - `browser/` manages Playwright Chromium and inspects visible controls.

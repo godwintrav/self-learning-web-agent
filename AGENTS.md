@@ -18,7 +18,7 @@ Use four-space indentation, `snake_case` for modules, functions, and variables, 
 
 ## Testing
 
-Use pytest and pytest-asyncio. Async tests are discovered automatically through the configured auto mode. Place tests under `tests/` and use names such as `test_inspector.py` and `test_extracts_required_fields`. Use controlled HTML fixtures for browser tests and temporary databases for persistence tests. The repository currently has an empty test suite and no configured coverage threshold.
+Use pytest and pytest-asyncio. Async tests are discovered automatically through the configured auto mode. Place tests under `tests/` and use names such as `test_inspector.py` and `test_extracts_required_fields`. Use controlled HTML fixtures for browser tests and temporary databases for persistence tests. Unit tests under `tests/unit/` run without a live browser or model API. The repository has no configured coverage threshold.
 
 ## Commits and Pull Requests
 
