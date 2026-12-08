@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")"
+NZWA_ROOT=$(pwd -P)
+NZWA_UID=$(id -u)
+NZWA_GID=$(id -g)
+export NZWA_ROOT NZWA_UID NZWA_GID
+
+if [ "${1:-}" = build ]; then
+    shift
+    exec docker compose build "$@" agent
+fi
+
+mkdir -p data/database logs
+exec docker compose run --rm agent "$@"

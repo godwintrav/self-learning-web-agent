@@ -1,0 +1,9 @@
+{"timestamp": "2026-12-05T15:13:06.950772+00:00", "run_id": "01a348bf-a9e5-4f27-8af6-97f40ad50f2b", "event": "run_started"}
+{"timestamp": "2026-12-05T15:13:11.615230+00:00", "run_id": "01a348bf-a9e5-4f27-8af6-97f40ad50f2b", "event": "model_call", "model": "gpt-5.4-mini-2026-03-17", "ai_calls": 1, "input_tokens": 1137, "output_tokens": 432, "cost_usd": 0.00279675, "correct_fields": 0, "expected_fields": 17, "workflow_id": null}
+{"timestamp": "2026-12-05T15:13:11.629519+00:00", "run_id": "01a348bf-a9e5-4f27-8af6-97f40ad50f2b", "event": "field_verified", "field_id": 3, "profile_key": "first_name", "passed": true}
+{"timestamp": "2026-12-05T15:13:11.635413+00:00", "run_id": "01a348bf-a9e5-4f27-8af6-97f40ad50f2b", "event": "field_verified", "field_id": 4, "profile_key": "last_name", "passed": true}
+{"timestamp": "2026-12-05T15:13:11.641308+00:00", "run_id": "01a348bf-a9e5-4f27-8af6-97f40ad50f2b", "event": "field_verified", "field_id": 6, "profile_key": "email", "passed": true}
+{"timestamp": "2026-12-05T15:13:13.505329+00:00", "run_id": "01a348bf-a9e5-4f27-8af6-97f40ad50f2b", "event": "field_verified", "field_id": 7, "profile_key": "country", "passed": true}
+{"timestamp": "2026-12-05T15:13:13.512262+00:00", "run_id": "01a348bf-a9e5-4f27-8af6-97f40ad50f2b", "event": "field_verified", "field_id": 10, "profile_key": "phone", "passed": true}
+{"timestamp": "2026-12-05T15:13:15.859327+00:00", "run_id": "01a348bf-a9e5-4f27-8af6-97f40ad50f2b", "event": "field_verified", "field_id": 11, "profile_key": "city", "passed": false}
+{"timestamp": "2026-12-05T15:13:15.889404+00:00", "run_id": "01a348bf-a9e5-4f27-8af6-97f40ad50f2b", "event": "learning_completed", "outcome": "failed", "ai_calls": 1, "input_tokens": 1137, "output_tokens": 432, "cost_usd": 0.00279675, "correct_fields": 5, "expected_fields": 19, "workflow_id": null, "elapsed_seconds": 8.938}

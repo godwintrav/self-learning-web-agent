@@ -1,0 +1,15 @@
+Avery Example
+SYNTHETIC TEST RESUME
+Toronto, Canada | avery@example.com
+
+Summary
+Full-stack engineer focused on AI applications, distributed systems, and cloud services.
+
+Technical skills
+Python, FastAPI, TypeScript, Node.js, React, AWS, PostgreSQL, Playwright
+
+Experience
+Software Engineer | Fictional Systems Lab
+- Built typed APIs for an assistant that searches internal documentation.
+- Added browser regression checks for a multi-step onboarding form.
+- Improved reliability of asynchronous jobs by adding retries and logging.

@@ -1,0 +1,10 @@
+{"timestamp": "2026-12-05T15:14:30.654980+00:00", "run_id": "b94c2eb7-c2f0-44bd-95ab-f222fd9788e0", "event": "run_started"}
+{"timestamp": "2026-12-05T15:14:35.471758+00:00", "run_id": "b94c2eb7-c2f0-44bd-95ab-f222fd9788e0", "event": "model_call", "model": "gpt-5.4-mini-2026-03-17", "ai_calls": 1, "input_tokens": 1138, "output_tokens": 411, "cost_usd": 0.002703, "correct_fields": 0, "expected_fields": 17, "workflow_id": null}
+{"timestamp": "2026-12-05T15:14:35.485286+00:00", "run_id": "b94c2eb7-c2f0-44bd-95ab-f222fd9788e0", "event": "field_verified", "field_id": 3, "profile_key": "first_name", "passed": true}
+{"timestamp": "2026-12-05T15:14:35.492342+00:00", "run_id": "b94c2eb7-c2f0-44bd-95ab-f222fd9788e0", "event": "field_verified", "field_id": 4, "profile_key": "last_name", "passed": true}
+{"timestamp": "2026-12-05T15:14:35.498178+00:00", "run_id": "b94c2eb7-c2f0-44bd-95ab-f222fd9788e0", "event": "field_verified", "field_id": 6, "profile_key": "email", "passed": true}
+{"timestamp": "2026-12-05T15:14:37.346153+00:00", "run_id": "b94c2eb7-c2f0-44bd-95ab-f222fd9788e0", "event": "field_verified", "field_id": 7, "profile_key": "country", "passed": true}
+{"timestamp": "2026-12-05T15:14:37.353232+00:00", "run_id": "b94c2eb7-c2f0-44bd-95ab-f222fd9788e0", "event": "field_verified", "field_id": 10, "profile_key": "phone", "passed": true}
+{"timestamp": "2026-12-05T15:14:39.208207+00:00", "run_id": "b94c2eb7-c2f0-44bd-95ab-f222fd9788e0", "event": "field_verified", "field_id": 11, "profile_key": "city", "passed": true}
+{"timestamp": "2026-12-05T15:14:39.218141+00:00", "run_id": "b94c2eb7-c2f0-44bd-95ab-f222fd9788e0", "event": "field_verified", "field_id": 15, "profile_key": "resume_path", "passed": false}
+{"timestamp": "2026-12-05T15:14:39.241268+00:00", "run_id": "b94c2eb7-c2f0-44bd-95ab-f222fd9788e0", "event": "learning_completed", "outcome": "failed", "ai_calls": 1, "input_tokens": 1138, "output_tokens": 411, "cost_usd": 0.002703, "correct_fields": 6, "expected_fields": 18, "workflow_id": null, "elapsed_seconds": 8.591}

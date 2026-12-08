@@ -1,0 +1,24 @@
+services:
+  agent:
+    image: near-zero-web-agent
+    build: .
+    init: true
+    shm_size: 1gb
+    user: "${NZWA_UID:-1000}:${NZWA_GID:-1000}"
+    working_dir: ${NZWA_ROOT:-/workspace}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HEADLESS: "true"
+    volumes:
+      - type: bind
+        source: ./data/profiles
+        target: ${NZWA_ROOT:-/workspace}/data/profiles
+        read_only: true
+      - type: bind
+        source: ./data/database
+        target: ${NZWA_ROOT:-/workspace}/data/database
+      - type: bind
+        source: ./logs
+        target: ${NZWA_ROOT:-/workspace}/logs

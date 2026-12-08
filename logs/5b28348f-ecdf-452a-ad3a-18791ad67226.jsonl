@@ -1,0 +1,7 @@
+{"timestamp": "2026-12-05T15:26:25.051538+00:00", "run_id": "5b28348f-ecdf-452a-ad3a-18791ad67226", "event": "run_started"}
+{"timestamp": "2026-12-05T15:26:26.807305+00:00", "run_id": "5b28348f-ecdf-452a-ad3a-18791ad67226", "event": "field_verified", "field_id": 3, "profile_key": "first_name", "passed": true}
+{"timestamp": "2026-12-05T15:26:26.810202+00:00", "run_id": "5b28348f-ecdf-452a-ad3a-18791ad67226", "event": "field_verified", "field_id": 4, "profile_key": "last_name", "passed": true}
+{"timestamp": "2026-12-05T15:26:26.813674+00:00", "run_id": "5b28348f-ecdf-452a-ad3a-18791ad67226", "event": "field_verified", "field_id": 6, "profile_key": "email", "passed": true}
+{"timestamp": "2026-12-05T15:26:35.763490+00:00", "run_id": "5b28348f-ecdf-452a-ad3a-18791ad67226", "event": "step_failed", "field_id": 7, "profile_key": "country", "error_type": "TimeoutError"}
+{"timestamp": "2026-12-05T15:26:35.802081+00:00", "run_id": "5b28348f-ecdf-452a-ad3a-18791ad67226", "event": "replay_paused", "reason": "Could not execute the saved mapping for field 7."}
+{"timestamp": "2026-12-05T15:26:35.802255+00:00", "run_id": "5b28348f-ecdf-452a-ad3a-18791ad67226", "event": "replay_completed", "outcome": "paused", "workflow_id": "ed54d7d5-590e-48c3-91c8-9d6c2f1b3256", "ai_calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "correct_fields": 3, "expected_fields": 18, "elapsed_seconds": 10.75}

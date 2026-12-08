@@ -2,57 +2,75 @@
 
 A Python browser agent that learns application-form workflows once, reuses them deterministically on similar forms, and invokes an LLM only for genuinely unfamiliar fields or recovery.
 
-## Current milestone
+## Quick start
 
-**Milestone 0: project foundation and browser inspection.** The current CLI can open a URL in a dedicated Playwright browser, inspect visible form controls, and save a structured page snapshot. It does not submit applications.
+Use the included synthetic Avery and Jordan profiles and résumés in
+`data/profiles/`. A fresh checkout starts without a workflow database. The
+agent creates `data/database/agent.db` on the first run.
 
-## Architecture
-
-- `browser/`: Playwright lifecycle and DOM inspection.
-- `models/`: validated page, field, and workflow schemas.
-- `memory/`: SQLite persistence for reusable workflow knowledge.
-- `engine/`: field classification and deterministic execution (next milestones).
-- `llm/`: provider abstraction for OpenAI and Ollama (next milestones).
-- `observability/`: append-only JSONL run events and token/cost accounting.
-
-## Setup
+Copy the example environment file and set `OPENAI_API_KEY` for the model
+calls used during learning:
 
 ```bash
-uv sync --extra dev
-uv run playwright install chromium
 cp .env.example .env
 ```
 
-Set `OPENAI_API_KEY` if using OpenAI. For Ollama, start the Ollama service and pull the model configured in `.env`.
-
 ## Run in Docker
 
-Build the image from the repository root:
+Install Docker with the Compose plugin. From the repository root, create
+`.env` as shown above, set `OPENAI_API_KEY`, and build the image once:
 
 ```bash
-docker build -t near-zero-web-agent .
+./nzwa-docker build
 ```
 
-Run a saved workflow using headless Chromium inside the container:
+Learn or reuse a workflow with the bundled synthetic Avery profile:
 
 ```bash
-docker run --rm --init --shm-size=1g \
-  --user "$(id -u):$(id -g)" \
-  --workdir "$PWD" \
-  --mount "type=bind,src=$PWD/data/profiles,dst=$PWD/data/profiles,readonly" \
-  --mount "type=bind,src=$PWD/data/database,dst=$PWD/data/database" \
-  --mount "type=bind,src=$PWD/logs,dst=$PWD/logs" \
-  near-zero-web-agent replay \
-  'https://job-boards.greenhouse.io/greenhouse/jobs/8214721' \
+./nzwa-docker apply 'https://job-boards.greenhouse.io/vercel/jobs/6195280004' \
+  --profile data/profiles/avery.json --interactive
+```
+
+After a successful first run, run the same command again or request replay
+explicitly:
+
+```bash
+./nzwa-docker replay 'https://job-boards.greenhouse.io/vercel/jobs/6195280004' \
   --profile data/profiles/avery.json
 ```
 
-The mounts preserve the host paths SQLite stores for imported profiles and
-résumés. Use a known, verified public form for replay. For a model-assisted
-run, change `replay` to `apply` and add `--env-file .env -e HEADLESS=true`
-before the image name. Add `-it` to `docker run` and `--interactive` to
-`nzwa` for terminal questions. Use host Chromium for manual browser sign-in
-and visible browser handoffs.
+The launcher reads `.env`, mounts profiles and résumés read-only, and keeps
+the workflow database in `data/database/` and raw logs in `logs/` on your
+machine. A fresh checkout creates an empty database on the first run.
+The CLI prints the outcome, verified field count, token usage, and log path.
+The agent stops before final **Submit**.
+
+Chromium runs headless in Docker. `--interactive` enables terminal
+questions. Use the local setup for browser sign-in and visible handoffs.
+
+## Local setup
+
+Install Python 3.11 or newer and `uv`, then run:
+
+```bash
+uv sync
+uv run playwright install chromium
+
+HEADLESS=false uv run nzwa apply \
+  'https://job-boards.greenhouse.io/vercel/jobs/6195280004' \
+  --profile data/profiles/avery.json --interactive
+```
+
+Use `uv sync --extra dev` to install development tools.
+
+## Architecture
+
+- `browser/` manages Playwright Chromium and inspects visible controls.
+- `models/` validates page, field, and workflow data.
+- `memory/` stores workflows, profiles, and private answers in SQLite.
+- `engine/` learns, replays, transfers, and repairs form workflows.
+- `llm/` plans mappings and generates or verifies answers through OpenAI.
+- `observability/` records run events and token and cost estimates in JSONL.
 
 ## Inspect a page
 
@@ -65,7 +83,7 @@ The browser runs in its own Playwright-managed Chromium instance. Use only test 
 ## Fill a job application
 
 ```bash
-HEADLESS=false uv run nzwa apply '<job-url>' --profile avery --interactive
+HEADLESS=false uv run nzwa apply '<job-url>' --profile data/profiles/avery.json --interactive
 ```
 
 `apply` replays a known posting, repairs a changed form, or picks a compatible
@@ -80,7 +98,7 @@ when applicable. You can also use this flag with `learn` or `replay`.
 
 ```bash
 uv run nzwa login 'https://www.linkedin.com/login' --session linkedin
-HEADLESS=false uv run nzwa apply '<linkedin-job-url>' --profile avery --session linkedin --interactive
+HEADLESS=false uv run nzwa apply '<linkedin-job-url>' --profile data/profiles/avery.json --session linkedin --interactive
 ```
 
 Sign in manually in the dedicated Chromium window. Keep the window open and
@@ -111,15 +129,15 @@ usage.
 
 ### Local test data
 
-- Use `--profile avery` or `--profile jordan` for manual testing after importing the rich profiles.
-- Use `data/profiles/avery.json` and `data/profiles/jordan.json` to reproduce the scored experiments.
-- Find one-off profile JSON files in `data/profiles/experiments/` and job-description overrides in `data/job-contexts/`.
+- Use `data/profiles/avery.json` and `data/profiles/jordan.json` for demos and benchmarks.
+- The résumé files sit next to their profiles. Keep job-description overrides in `data/job-contexts/`.
+- Historical profile inputs and legacy answer-cache backups stay in the local, ignored `data/profile-archive/`. See the [benchmark results](benchmark_results.md) for learning, replay, and cross-company transfer with the consolidated profiles.
 
 Profiles, private answers, and workflows share the local `data/database/agent.db` database.
 To register a profile ID or refresh an imported profile after editing its JSON, run:
 
 ```bash
-uv run nzwa import-profile data/profiles/avery-rich.json --profile-id avery
+uv run nzwa import-profile data/profiles/avery.json --profile-id avery
 ```
 
 Existing `--profile path/to/profile.json` commands still work and refresh that profile in
@@ -127,8 +145,8 @@ SQLite. Import copies any older answer cache alongside the JSON. Résumés stay 
 
 ### Profile facts and draft answers
 
-Use the local synthetic profiles `data/profiles/avery-rich.json` and
-`data/profiles/jordan-rich.json` to try richer inputs. Store a supplied
+Use the local synthetic profiles `data/profiles/avery.json` and
+`data/profiles/jordan.json` as the demo and benchmark inputs. Store a supplied
 experience fact as a complete first-person sentence under a descriptive
 `fact_*` key, such as `fact_python_api_experience`. Keep explicit preferences
 and attestations in their own keys. Set
@@ -177,7 +195,7 @@ they resolve to the same application URL.
 
 ```bash
 HEADLESS=false uv run nzwa learn 'https://apply.workable.com/fable-1/j/2535E7A852/' \
-  --profile data/profiles/avery-rich.json
+  --profile data/profiles/avery.json
 ```
 
 Job pages that omit details can use `--job-context data/job-contexts/fable-job-context.json` as an
@@ -188,7 +206,7 @@ from the original posting. Use the same override when replaying.
 
 ```bash
 HEADLESS=false uv run nzwa learn 'https://apply.workable.com/fable-1/j/2535E7A852/' \
-  --profile data/profiles/avery-rich.json --interactive
+  --profile data/profiles/avery.json --interactive
 ```
 
 With `learn --interactive`, Chromium stays open while the CLI asks for
@@ -218,13 +236,9 @@ active form layout by fewer actions, lower known cost, and shorter time,
 with attempt registration order as the final tie-breaker. URL lookup
 ignores recognized tracking parameters and retains job identifiers.
 
-Replay checks the live controls before filling. If a required field is
-added, replay fills the matched controls and reports the new field as
-unanswered. Run `learn` again with
-the corresponding answer in the profile. A verified run on the changed
-layout can activate a new workflow revision for the same URL. Earlier
-workflows and attempt records remain available. Final Submit is the
-stopping point in both modes.
+Replay checks live controls before filling and automatically attempts a repair
+when a required field changes. A verified repair can activate a new workflow
+revision for the same URL. Earlier workflows and attempts remain available.
 
 ## Transfer a workflow to a similar form
 
@@ -234,7 +248,7 @@ and options on the first page. Greenhouse candidates can come from other
 companies' boards. Replay verifies reused mappings and sends remaining fields
 through the learning pipeline. A successful pre-submit check saves a workflow
 for the target URL. Use `--transfer-from <workflow-id>` to choose a specific
-source. If no compatible source exists, run `learn` to start from scratch. See the [cross-company experiment](december_7_transfer_evidence.md)
+source. If no compatible source exists, run `learn` to start from scratch. See the [cross-company experiment](cross_company_transfer_evidence.md)
 for the answer keys and measured results.
 
 ## Repair a changed form
@@ -279,7 +293,10 @@ separate test setup.
 
 ## Safety boundary
 
-The agent can inspect and dry-run an application across multiple pages. Later application workflows will fill test/application data but must pause for explicit human review before final submission. Legal declarations and other sensitive attestations must come from verified user-provided data; the agent must not guess.
+Use only synthetic test profiles and résumés for dry runs. The agent stops
+before the final Submit control and blocks browser write requests during the
+run. Legal declarations and other sensitive attestations require an explicit
+answer.
 
 ## Evidence discipline
 

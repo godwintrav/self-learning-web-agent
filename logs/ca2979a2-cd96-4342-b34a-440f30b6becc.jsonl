@@ -1,0 +1,3 @@
+{"timestamp": "2026-12-05T15:27:16.809177+00:00", "run_id": "ca2979a2-cd96-4342-b34a-440f30b6becc", "event": "run_started"}
+{"timestamp": "2026-12-05T15:27:16.810580+00:00", "run_id": "ca2979a2-cd96-4342-b34a-440f30b6becc", "event": "replay_paused", "reason": "No verified workflow found for that ID."}
+{"timestamp": "2026-12-05T15:27:16.810649+00:00", "run_id": "ca2979a2-cd96-4342-b34a-440f30b6becc", "event": "replay_completed", "outcome": "paused", "workflow_id": "nonexistent-task4-workflow", "ai_calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "correct_fields": 0, "expected_fields": 0, "elapsed_seconds": 0.001}
