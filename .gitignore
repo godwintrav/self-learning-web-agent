@@ -107,3 +107,6 @@ playwright-report/
 !/logs/f92e6070-f3bc-4872-a21b-fff775fa3e87.jsonl
 !/logs/fa79ef94-ac54-4eeb-bfb4-1442efdf7833.jsonl
 !/logs/fd9de284-a9e7-42de-bba4-a35637d5c380.jsonl
+
+# Internal planning checklist
+/scored_experiment_checklist.md

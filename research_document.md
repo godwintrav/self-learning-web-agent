@@ -12,7 +12,7 @@ Unmatched questions can add generation and review calls. On Planet, field planni
 
 ## 2. Learn from results and pick a winner
 
-Learning records live controls, profile mappings, and verified transitions in SQLite. The browser checks each fill and the final pre-submit state before the workflow becomes eligible for reuse. Attempts retain outcomes, including failures. The ranking prefers verified success, then fewer actions, lower known cost, and shorter time, with attempt order breaking ties. Workflow mappings are shared across profiles, while private answers stay scoped to the profile. Jordan replayed the same workflow with **18/18 correct** and zero model calls, including profile-specific work-authorization and employment-restriction answers. [Best-of-ten and independent key](greenhouse_benchmark_results.md) · [Jordan audit](scored_experiment_checklist.md) · [Jordan replay](logs/cf57985f-47d7-4b75-8a4a-5a43b6510f96.jsonl)
+Learning records live controls, profile mappings, and verified transitions in SQLite. The browser checks each fill and the final pre-submit state before the workflow becomes eligible for reuse. Attempts retain outcomes, including failures. The ranking prefers verified success, then fewer actions, lower known cost, and shorter time, with attempt order breaking ties. Workflow mappings are shared across profiles, while private answers stay scoped to the profile. Jordan replayed the same workflow with **18/18 correct** and zero model calls, including profile-specific work-authorization and employment-restriction answers. [Best-of-ten and independent key](greenhouse_benchmark_results.md) · [Jordan audit](greenhouse_answer_key.md) · [Jordan replay](logs/cf57985f-47d7-4b75-8a4a-5a43b6510f96.jsonl)
 
 Five of ten Greenhouse attempts completed. Those five shared the same 18-action sequence. Attempt 8 won at **$0.00282885** and **11.619 seconds**, the fastest among the equally priced successful attempts. A separate replay automatically selected its workflow. [Ten-attempt ranking](greenhouse_benchmark_results.md) · [Automatic winner selection](logs/79b5cf48-4069-48eb-9306-f4f13e5177e5.jsonl)
 
@@ -40,7 +40,7 @@ A controlled fixture renamed and moved a required field at the same URL. Default
 | Vercel AI every field [log](logs/5cc73f81-c2e5-4932-a6a3-4324642ac12e.jsonl) | 7/7 + résumé | 8 | 8,805 | $0.00778875 | 15.035 |
 | Vercel automatic transfer [log](logs/5d5715a6-8fe9-4e27-915d-243da71e07eb.jsonl) | 7/7 + résumé | 0 | 0 | $0 | 6.226 |
 
-Both completed repeat cases met the **95% reduction target**. Vercel transfer used **100% fewer tokens** than the Greenhouse learning run and Vercel’s own baseline. The reported correctness comes from independently checking the saved mappings against the expected answers and verifying browser readback. [Greenhouse answer key](scored_experiment_checklist.md) · [Vercel answer key](cross_company_transfer_evidence.md)
+Both completed repeat cases met the **95% reduction target**. Vercel transfer used **100% fewer tokens** than the Greenhouse learning run and Vercel’s own baseline. The reported correctness comes from independently checking the saved mappings against the expected answers and verifying browser readback. [Greenhouse answer key](greenhouse_answer_key.md) · [Vercel answer key](cross_company_transfer_evidence.md)
 
 <!-- pagebreak -->
 
